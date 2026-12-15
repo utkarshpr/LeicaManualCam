@@ -4,6 +4,7 @@ import CoreMotion
 import AVKit
 import PhotosUI
 import UniformTypeIdentifiers
+import AudioToolbox
 
 private enum Dial: String, CaseIterable { case exp = "EV", iso = "ISO", shutter = "SHUTTER", focus = "FOCUS", wb = "WB", tint = "TINT" }
 private enum Drawer: String, CaseIterable { case manual = "MANUAL", looks = "LOOKS", format = "FORMAT", tools = "TOOLS", presets = "PRESETS" }
@@ -291,6 +292,7 @@ struct CameraView: View {
     @AppStorage("geotag") private var geotag = false
     @AppStorage("infoOverlay") private var infoOverlay = false
     @AppStorage("coach") private var coachOn = true
+    @AppStorage("shutterSound") private var shutterSound = true
     @State private var dismissedTips: Set<String> = []
     @AppStorage("focusBracket") private var focusBracketOn = false
     @AppStorage("focusStack") private var focusStack = true
@@ -1757,6 +1759,7 @@ struct CameraView: View {
                 toolSection("INTERFACE", page: 2) {
                     toggleChip("eye.slash", "AUTO-HIDE UI", $autoHide)
                     toggleChip("info.circle", "SHOT INFO", $infoOverlay)
+                    toggleChip("speaker.wave.2", "SHUTTER SOUND", $shutterSound)
                     Button { seenGuide = false } label: { chip("questionmark.circle", "SHOW GUIDE") }.buttonStyle(PressStyle())
                     Button { resetAll() } label: { chip("arrow.counterclockwise", "RESET ALL") }.buttonStyle(PressStyle())
                 }
@@ -2014,9 +2017,17 @@ struct CameraView: View {
         .animation(.spring(response: 0.35, dampingFraction: 0.7), value: camera.lastThumbnail)
     }
 
+    /// System camera sounds: 1108 shutter, 1117 start recording, 1118 stop recording. Follows the phone's silent switch.
+    private func playCameraSound(_ id: SystemSoundID) { if shutterSound { AudioServicesPlaySystemSound(id) } }
     private func shutterPressed() {
         if isVideo {
-            haptic(.heavy)
+            if camera.isRecording {
+                playCameraSound(1118)                                   // end of recording
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+            } else {
+                playCameraSound(1117)                                   // start of recording (before the mic opens)
+                haptic(.heavy)
+            }
             camera.toggleRecording(slowMotion: mode == "SLOW", timeLapse: mode == "TIMELAPSE", cinematic: mode == "CINEMATIC")
             return
         }
@@ -2075,6 +2086,7 @@ struct CameraView: View {
     private func fireShutter() {
         whenSteady {
             haptic(.rigid)
+            playCameraSound(1108)                       // shutter click
             flashNow()      // instant visual feedback, before any camera work
             if focusBracketOn { camera.focusBracket() } else if bracketOn { camera.bracket() } else if burstOn { camera.burst() } else { camera.capture() }
         }
