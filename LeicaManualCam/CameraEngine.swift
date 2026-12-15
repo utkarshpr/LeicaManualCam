@@ -96,7 +96,7 @@ final class CameraEngine: NSObject, ObservableObject {
     }
     /// Histogram data lives in its own object so ~10 updates/second redraw only the histogram, not the whole screen.
     let hist = HistogramModel()
-    var isForeground = true
+    var isForeground = true { didSet { if isForeground, !oldValue { configureFeedbackAudio() } } }
     /// How the phone is physically held (the screen stays portrait, like the system camera when rotation is locked).
     private(set) var lastDeviceOrientation: UIDeviceOrientation = .portrait
     /// 0 portrait, 1 landscape (home button right), 2 landscape (home button left), 3 upside down
@@ -290,7 +290,16 @@ final class CameraEngine: NSObject, ObservableObject {
         updateThermal()
         NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in self?.updateThermal() }
     }
+    /// While the camera (and later the microphone) is running, iOS silences haptics and system sounds unless the app says otherwise.
+    func configureFeedbackAudio() {
+        session.automaticallyConfiguresApplicationAudioSession = false
+        let a = AVAudioSession.sharedInstance()
+        try? a.setCategory(.playAndRecord, mode: .videoRecording, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetooth])
+        try? a.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        try? a.setActive(true)
+    }
     func start() {
+        configureFeedbackAudio()
         startHousekeeping()
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized: configureAndRun()
@@ -723,6 +732,7 @@ final class CameraEngine: NSObject, ObservableObject {
                 self.savedColorSpace = self.device?.activeColorSpace
                 if granted, let mic = AVCaptureDevice.default(for: .audio), let input = try? AVCaptureDeviceInput(device: mic), self.session.canAddInput(input) {
                     self.session.addInput(input)
+                    self.configureFeedbackAudio()
                 }
                 var switchedForCinematic = false
                 let specialVideoCamera = cinematic ? self.dualWideCamera : slowMotion ? self.physicalWideCamera : nil
