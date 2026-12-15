@@ -279,7 +279,7 @@ struct CameraView: View {
     @StateObject private var camera = CameraEngine()
     @State private var level = LevelMonitor()
     @State private var dial: Dial = .shutter
-    @State private var drawer: Drawer? = .manual
+    @State private var drawer: Drawer? = nil   // starts collapsed: just the shutter, readouts and one handle
     @AppStorage("look") private var lookRaw = Look.original.rawValue
     @AppStorage("lookStrength") private var lookStrength = 1.0
     @AppStorage("peaking") private var peaking = false
@@ -744,8 +744,6 @@ struct CameraView: View {
             } label: {
                 roundIcon(camera.flashMode == "OFF" ? "bolt.slash.fill" : "bolt.fill", tint: camera.flashMode == "ON" ? .yellow : .white)
             }.disabled(!camera.flashAvailable || isVideo)
-            Button { haptic(); camera.toggleTorch() } label: { roundIcon(camera.torchOn ? "flashlight.on.fill" : "flashlight.off.fill", tint: camera.torchOn ? .yellow : .white) }
-                .buttonStyle(PressStyle())
             Button { haptic(); camera.flipCamera() } label: { roundIcon("arrow.triangle.2.circlepath.camera", tint: .white) }
                 .buttonStyle(PressStyle()).disabled(camera.isRecording)
             Spacer()
@@ -753,16 +751,16 @@ struct CameraView: View {
                 Text(isFull ? "16:9" : aspect).font(.system(size: 11, weight: .heavy)).foregroundStyle(isFull ? Color.black : .white)
                     .padding(.horizontal, 11).frame(height: 36).neuToggle(isFull)
             }.buttonStyle(PressStyle())
-            if camera.supportsRAW && mode == "PHOTO" {
-                Button { haptic(); camera.rawEnabled.toggle() } label: {
-                    Text("RAW").font(.system(size: 11, weight: .heavy, design: .default)).foregroundStyle(camera.rawEnabled ? .black : .white)
-                        .padding(.horizontal, 11).frame(height: 36).neuToggle(camera.rawEnabled)
-                }.buttonStyle(PressStyle())
-            }
-            Button { hideMenus() } label: { roundIcon("eye.slash", tint: accent) }.buttonStyle(PressStyle())
-            Button { haptic(); gridStyle = (gridStyle + 1) % 5; camera.message = "Guide: " + Self.gridNames[gridStyle] } label: {
-                roundIcon(["square", "grid", "plus.viewfinder", "rectangle.split.3x1", "xmark.square"][gridStyle], tint: gridStyle == 0 ? .white.opacity(0.6) : .white)
-            }.buttonStyle(PressStyle())
+            Menu {
+                Button(camera.torchOn ? "Torch off" : "Torch on", systemImage: camera.torchOn ? "flashlight.off.fill" : "flashlight.on.fill") { haptic(); camera.toggleTorch() }
+                if camera.supportsRAW && mode == "PHOTO" {
+                    Button(camera.rawEnabled ? "RAW on — tap for off" : "RAW off — tap for on", systemImage: "camera.filters") { haptic(); camera.rawEnabled.toggle() }
+                }
+                Button("Guide: " + Self.gridNames[gridStyle] + " — next", systemImage: "grid") {
+                    haptic(); gridStyle = (gridStyle + 1) % 5; camera.message = "Guide: " + Self.gridNames[gridStyle]
+                }
+                Button("Hide menus", systemImage: "eye.slash") { hideMenus() }
+            } label: { roundIcon("ellipsis", tint: .white) }
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
     }
@@ -1027,7 +1025,39 @@ struct CameraView: View {
     }
 
     // MARK: Drawer
-    private var drawerTabs: some View {
+    @ViewBuilder private var drawerTabs: some View {
+        if drawer == nil { collapsedBar } else { expandedTabs }
+    }
+    private var shutterText: String { camera.shutter >= 0.5 ? String(format: "%.1fs", camera.shutter) : "1/\(max(1, Int((1 / camera.shutter).rounded())))" }
+    /// Collapsed bottom: live exposure readouts (tap one to adjust it) and a handle that opens the full menu.
+    private var collapsedBar: some View {
+        HStack(spacing: 8) {
+            readout("ISO", camera.autoExposure ? "AUTO" : "\(Int(camera.iso))", .iso)
+            readout("SHUTTER", camera.autoExposure ? "AUTO" : shutterText, .shutter)
+            readout("EV", String(format: "%+.1f", camera.exposureBias), .exp)
+            Spacer(minLength: 0)
+            Button { haptic(.soft); withAnimation(.easeOut(duration: 0.2)) { drawer = .manual } } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.up").font(.system(size: 10, weight: .bold))
+                    Text("MENU").font(.system(size: 10, weight: .heavy)).tracking(0.5)
+                }
+                .foregroundStyle(Theme.muted).padding(.horizontal, 12).frame(height: 30)
+                .background(Capsule().fill(Color.white.opacity(0.08)))
+            }.buttonStyle(PressStyle())
+        }
+        .padding(.horizontal, 14)
+    }
+    private func readout(_ label: String, _ value: String, _ target: Dial) -> some View {
+        Button { haptic(.soft); dial = target; withAnimation(.easeOut(duration: 0.2)) { drawer = .manual } } label: {
+            VStack(spacing: 1) {
+                Text(label).font(.system(size: 7, weight: .bold)).tracking(0.6).foregroundStyle(Theme.muted)
+                Text(value).font(.system(size: 12, weight: .bold).monospacedDigit()).foregroundStyle(.white)
+            }
+            .frame(minWidth: 52).padding(.horizontal, 6).frame(height: 32)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white.opacity(0.07)))
+        }.buttonStyle(PressStyle())
+    }
+    private var expandedTabs: some View {
         HStack(spacing: 4) {
             ForEach(Drawer.allCases, id: \.self) { d in
                 Button { haptic(); drawer = drawer == d ? nil : d } label: {
