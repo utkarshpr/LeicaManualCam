@@ -105,6 +105,24 @@ final class CameraEngine: NSObject, ObservableObject {
     private var previewMaxWidth: CGFloat { thermalLevel >= 1 || lowPower ? 540 : 720 }
     private var lowPower: Bool { ProcessInfo.processInfo.isLowPowerModeEnabled }
     @Published var suggestedLook: String?
+    /// What the photo coach sees in the scene (updated every couple of seconds while the coach is on).
+    @Published var scene = SceneStats()
+    var coachEnabled = false
+    struct PresetAdvice: Equatable { var name: String; var why: String }
+    /// Stable recommendation (the same preset must win twice in the last three looks, so it does not flicker).
+    @Published var advice: PresetAdvice?
+    private var adviceVotes: [PresetAdvice?] = []
+    struct SceneStats: Equatable {
+        var faces = 0
+        var faceHeight: CGFloat = 0      // tallest face as a fraction of frame height
+        var faceCenterY: CGFloat = 0.5   // 0 bottom … 1 top
+        var luma: Double = 0.4
+        var highlights: Double = 0       // share of pixels almost white
+        var shadows: Double = 0          // share of pixels almost black
+        var backlit = false              // face much darker than the scene
+        var red = 0.4, green = 0.4, blue = 0.4   // average colour of the whole frame
+        var labels: [String: Float] = [:]        // what Vision thinks is in the picture (top labels, confidence rounded to 0.05)
+    }
     var suggestionsEnabled = true { didSet { if !suggestionsEnabled { DispatchQueue.main.async { self.suggestedLook = nil } } } }
     private var lastSuggestTime = Date.distantPast
     private var wbPickPoint: CGPoint?
@@ -1214,7 +1232,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
         let needLook = !compareRaw && !videoMode && thermalLevel < 2 && (look != .original || LookProcessor.hasExtras)
         let needOverlay = peakingEnabled || zebraEnabled || falseColorEnabled
         let needScopes = histogramEnabled || waveformEnabled
-        guard isForeground, Date() >= pauseFramesUntil, !isRecording, needLook || needOverlay || needScopes || trailActive || thumbCompletion != nil || magnifierEnabled || wbPickPoint != nil || suggestionsEnabled || snapshotRequested || clearOverlayAfterSwap || panoSweeping,
+        guard isForeground, Date() >= pauseFramesUntil, !isRecording, needLook || needOverlay || needScopes || trailActive || thumbCompletion != nil || magnifierEnabled || wbPickPoint != nil || suggestionsEnabled || coachEnabled || snapshotRequested || clearOverlayAfterSwap || panoSweeping,
               let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         frameCounter &+= 1
         if panoSweeping { handlePanoFrame(buffer); return }
@@ -1246,7 +1264,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
             }
         }
         if let pt = wbPickPoint { wbPickPoint = nil; applyPickedWhiteBalance(buffer, at: pt) }
-        if suggestionsEnabled, thermalLevel == 0, !lowPower, !trailActive, Date().timeIntervalSince(lastSuggestTime) > 4 {
+        if suggestionsEnabled || coachEnabled, thermalLevel == 0, !lowPower, !trailActive, Date().timeIntervalSince(lastSuggestTime) > (coachEnabled ? 2.5 : 4) {
             lastSuggestTime = Date(); analyzeScene(buffer)
         }
         if magnifierEnabled, !trailActive, frameCounter % 2 == 0 {
@@ -1583,15 +1601,49 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
     // MARK: Scene analysis → look suggestion
     private func analyzeScene(_ buffer: CVPixelBuffer) {
         var img = CIImage(cvPixelBuffer: buffer).oriented(frameOrientation())
-        let k = 256 / max(img.extent.width, img.extent.height)
+        let k = (coachEnabled ? 320 : 256) / max(img.extent.width, img.extent.height)
         img = img.transformed(by: CGAffineTransform(scaleX: k, y: k))
         let faceReq = VNDetectFaceRectanglesRequest()
-        let hasFace = (try? VNImageRequestHandler(ciImage: img, options: [:]).perform([faceReq])) != nil && !(faceReq.results?.isEmpty ?? true)
+        let classReq = VNClassifyImageRequest()
+        let requests: [VNRequest] = coachEnabled ? [faceReq, classReq] : [faceReq]
+        let hasFace = (try? VNImageRequestHandler(ciImage: img, options: [:]).perform(requests)) != nil && !(faceReq.results?.isEmpty ?? true)
+        var stats = SceneStats()
+        if coachEnabled {
+            let faces = faceReq.results ?? []
+            stats.faces = faces.count
+            if let big = faces.max(by: { $0.boundingBox.height < $1.boundingBox.height }) {
+                stats.faceHeight = big.boundingBox.height; stats.faceCenterY = big.boundingBox.midY
+                let r = big.boundingBox
+                let region = img.cropped(to: CGRect(x: img.extent.minX + r.minX * img.extent.width, y: img.extent.minY + r.minY * img.extent.height,
+                                                    width: r.width * img.extent.width, height: r.height * img.extent.height))
+                let fa = region.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: region.extent)])
+                var fp = [UInt8](repeating: 0, count: 4)
+                LookProcessor.context.render(fa, toBitmap: &fp, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: nil)
+                stats.luma = -1; stats.backlit = false
+                let faceLuma = (0.299 * Double(fp[0]) + 0.587 * Double(fp[1]) + 0.114 * Double(fp[2])) / 255
+                stats.luma = faceLuma   // temporarily the face's brightness; replaced below by the whole-scene value
+            }
+            for o in (classReq.results ?? []).prefix(12) where o.confidence >= 0.08 {
+                stats.labels[o.identifier] = (o.confidence * 20).rounded() / 20
+            }
+            let bins = 16
+            let hist = img.applyingFilter("CIAreaHistogram", parameters: [kCIInputExtentKey: CIVector(cgRect: img.extent), "inputScale": 1.0, "inputCount": bins])
+            var buf = [Float](repeating: 0, count: bins * 4)
+            LookProcessor.context.render(hist, toBitmap: &buf, rowBytes: bins * 16, bounds: CGRect(x: 0, y: 0, width: bins, height: 1), format: .RGBAf, colorSpace: nil)
+            let l = (0..<bins).map { Double(0.299 * buf[$0 * 4] + 0.587 * buf[$0 * 4 + 1] + 0.114 * buf[$0 * 4 + 2]) }
+            let total = max(l.reduce(0, +), 1e-6)
+            stats.highlights = l[bins - 1] / total
+            stats.shadows = (l[0] + l[1]) / total
+            let faceLuma = stats.faces > 0 ? stats.luma : -1
+            stats.luma = l.enumerated().reduce(0) { $0 + Double($1.offset) / Double(bins - 1) * $1.element } / total
+            if faceLuma >= 0 { stats.backlit = faceLuma < 0.3 && stats.luma > faceLuma + 0.18 }
+        }
         let avg = img.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: img.extent)])
         var px = [UInt8](repeating: 0, count: 4)
         LookProcessor.context.render(avg, toBitmap: &px, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBA8, colorSpace: nil)
         let r = Double(px[0]) / 255, g = Double(px[1]) / 255, b = Double(px[2]) / 255
         let luma = 0.299 * r + 0.587 * g + 0.114 * b
+        stats.red = r; stats.green = g; stats.blue = b
         let suggestion: String?
         if hasFace { suggestion = Look.portra.rawValue }
         else if luma < 0.16 { suggestion = Look.cinestill.rawValue }
@@ -1600,7 +1652,85 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
         else if r > b * 1.3 && luma > 0.3 { suggestion = Look.sunkissed.rawValue }
         else if luma > 0.62 { suggestion = Look.airy.rawValue }
         else { suggestion = nil }
-        DispatchQueue.main.async { [weak self] in if self?.suggestedLook != suggestion { self?.suggestedLook = suggestion } }
+        DispatchQueue.main.async { [weak self] in
+            if self?.suggestedLook != suggestion { self?.suggestedLook = suggestion }
+            if self?.coachEnabled == true {
+                if self?.scene != stats { self?.scene = stats }
+                self?.updateAdvice(CameraEngine.recommendPreset(stats))
+            }
+        }
+    }
+
+    private func updateAdvice(_ new: PresetAdvice?) {
+        adviceVotes.append(new)
+        if adviceVotes.count > 3 { adviceVotes.removeFirst() }
+        let names = adviceVotes.compactMap { $0?.name }
+        let winner = Dictionary(grouping: names, by: { $0 }).max { $0.value.count < $1.value.count }
+        let result = (winner?.value.count ?? 0) >= 2 ? adviceVotes.last(where: { $0?.name == winner?.key }) ?? nil : nil
+        if advice != result { advice = result }
+    }
+
+    /// Scores every starter preset from what Vision recognises plus brightness, colour, faces and light, and returns the best.
+    static func recommendPreset(_ s: SceneStats) -> PresetAdvice? {
+        var score: [String: Double] = [:]
+        var reason: [String: String] = [:]
+        func add(_ preset: String, _ value: Double, _ why: String) {
+            score[preset, default: 0] += value
+            if value >= (score[preset] ?? 0) - value || reason[preset] == nil { reason[preset] = why }
+        }
+        func L(_ id: String) -> Double { Double(s.labels[id] ?? 0) }
+        func pct(_ id: String) -> String { "\(Int((L(id) * 100).rounded()))%" }
+        let dark = s.luma < 0.2
+        // — Scenery
+        add("Sunset Sky", L("sunset_sunrise") * 1.6, "Sunset or sunrise sky (\(pct("sunset_sunrise")))")
+        add("Seascape", (L("beach") + L("ocean")) * 1.3, "Beach or sea (\(pct(L("beach") > L("ocean") ? "beach" : "ocean")))")
+        add("Lake Reflections", (L("lake") + L("water_body") * 0.7 + L("river") * 0.7), "Calm water")
+        add("Waterfall Day", L("waterfall") * 1.6, "Waterfall (\(pct("waterfall")))")
+        add("Mountain Peaks", (L("mountain") + L("hill") * 0.6) * 1.3, "Mountains (\(pct("mountain")))")
+        add("Rolling Hills", (L("hill") * 0.8 + L("grass") * 0.5 + L("prairie") * 0.5 + L("farm") * 0.6 + L("rice_field") * 0.8), "Open green countryside")
+        add("Forest Trail", (L("forest") + L("tree") * 0.5 + L("oak_tree") * 0.6 + L("palm_tree") * 0.4 + L("eucalyptus_tree") * 0.6) * 1.2, "Trees and woodland")
+        add("Autumn Foliage", L("maple_tree") * 1.2 + (s.red > s.blue * 1.4 && s.green < s.red ? L("tree") * 0.5 : 0), "Autumn trees")
+        add("Winter Snow", (L("snow") + L("ice") * 0.8 + L("iceberg") + L("snowman") * 0.6) * 1.4, "Snow and ice (\(pct("snow")))")
+        add("Desert Dunes", (L("desert") + L("sand_dune")) * 1.4, "Desert sand")
+        add("Dreamy Pastel", (L("flower") + L("garden") * 0.8 + L("petunia") + L("sunflower")) * 0.9, "Flowers and soft colour")
+        add("Rainbow & Sky", L("rainbow") * 2, "Rainbow")
+        add("Storm Clouds", (L("storm") + L("thunderstorm") + L("cloudy") * 0.5) * 1.3, "Heavy clouds")
+        add("Lightning Capture", L("lightning") * 1.8, "Lightning")
+        add("Soft Overcast", L("cloudy") * (s.luma > 0.3 ? 0.8 : 0.3), "Overcast light")
+        add("Wide Vista", (L("blue_sky") + L("sky") * 0.5) * 0.8, "Big open sky")
+        add("City Skyline", (L("cityscape") + L("skyscraper") + L("tower") * 0.5) * 1.1, "City skyline (\(pct("cityscape")))")
+        add("Landmark & Monument", (L("monument") + L("statue") + L("museum") * 0.8 + L("belltower") + L("clock_tower") + L("lighthouse")) * 1.1, "Landmark or monument")
+        add("Street", (L("street") + L("alley") + L("street_sign") * 0.5 + L("road") * 0.5 + L("streetcar") * 0.5) * 0.9, "Street scene")
+        add("Architecture", (L("building") + L("bridge") * 0.8 + L("apartment")) * 0.8, "Buildings")
+        // — Night
+        add("Night Sky", (L("night_sky") + L("moon") + L("aurora")) * 1.6, "Night sky")
+        add("Fireworks", L("fireworks") * 2, "Fireworks")
+        add("Night", dark && s.faces == 0 ? 0.9 : 0, "Very dark scene")
+        add("Neon Night Walk", dark && (L("street") + L("cityscape") + L("traffic_light")) > 0.2 ? 0.6 : 0, "Night street lights")
+        // — Food & drink (the camera sees plates up close)
+        add("Pizza & Burgers", (L("pizza") + L("hamburger") + L("hotdog")) * 1.6, "Pizza or burger")
+        add("Bakery & Desserts", (L("cake") + L("cake_regular") + L("cupcake") + L("dessert") + L("pancake") + L("ice_cream") + L("cheesecake") + L("birthday_cake") + L("bread") * 0.8 + L("frozen_dessert")) * 1.4, "Dessert or bakery")
+        add("Drinks & Beverages", (L("coffee") + L("drink") + L("juice") + L("tea_drink") + L("drinking_glass") * 0.8) * 1.4, "Drinks")
+        add("45° Plated Dish", (L("food") + L("seafood") * 0.8 + L("rice") * 0.6) * 1.2, "Food (\(pct("food")))")
+        // — Indoors
+        add("Indoor · Restaurant & Cafe", (L("restaurant") + L("dining_room") * 0.8) * 1.2, "Restaurant interior")
+        add("Indoor · Room & Interior", (L("living_room") + L("bedroom") + L("kitchen") + L("interior_room") + L("interior_shop") * 0.8 + L("bathroom") * 0.5) * 1.1, "Room interior")
+        add("Concert", (L("concert") + L("nightclub")) * 1.5, "Stage or club lighting")
+        add("Action Burst", (L("sport") + L("motorsport") + L("skydiving") + L("snowboarding") + L("watersport") + L("sports_equipment") * 0.5) * 1.2, "Fast action")
+        // — People (a real face outweighs everything but dramatic light)
+        if s.faces > 0 {
+            if s.backlit { add("Sunkissed Portrait", 1.4, "Person with light behind them") }
+            else if dark { add("Indoor · Low Light", 1.3, "Person in dim light") }
+            else if s.faces >= 3 { add("Group Selfie Trip", 1.1, "A group of people") }
+            else { add("Portrait", 1.2, "Person in frame") }
+        }
+        // — Light quality modifiers
+        let outdoors = L("sky") + L("blue_sky") + L("mountain") + L("beach") + L("ocean") + L("hill") + L("tree") + L("grass") + L("cityscape") > 0.3
+        if s.highlights > 0.07, outdoors { add("Harsh Sun Control", 0.9 + s.highlights, "Bright sun is blowing out highlights") }
+        if s.red > s.blue * 1.3, s.luma > 0.3, outdoors { add("Golden Hour", 0.8, "Warm golden light") }
+        if s.luma < 0.28, s.red > s.blue * 1.25, s.faces == 0, L("restaurant") + L("living_room") + L("kitchen") + L("interior_room") > 0.15 { add("Indoor · Warm Bulbs", 0.8, "Dim, warm indoor light") }
+        guard let best = score.max(by: { $0.value < $1.value }), best.value >= 0.3 else { return nil }
+        return PresetAdvice(name: best.key, why: reason[best.key] ?? "Matches this scene")
     }
 
     // MARK: White-balance picker

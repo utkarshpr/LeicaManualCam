@@ -289,6 +289,8 @@ struct CameraView: View {
     @AppStorage("waveform") private var showWaveform = false
     @AppStorage("geotag") private var geotag = false
     @AppStorage("infoOverlay") private var infoOverlay = false
+    @AppStorage("coach") private var coachOn = true
+    @State private var dismissedTips: Set<String> = []
     @AppStorage("focusBracket") private var focusBracketOn = false
     @AppStorage("focusStack") private var focusStack = true
     @AppStorage("burst") private var burstOn = false
@@ -354,6 +356,106 @@ struct CameraView: View {
     @State private var presetCategory = "FOOD"
     @State private var lookSearch = ""
     @State private var presetSearch = ""
+    // MARK: Photo coach
+    struct CoachTip: Equatable {
+        var id: String, icon: String, title: String, detail: String
+        var action: String? = nil          // button label, if the tip can be applied in one tap
+    }
+    /// The single most important thing to fix right now (most urgent first), or nil when the shot looks fine.
+    private var coachTip: CoachTip? {
+        let sc = camera.scene
+        var tips: [CoachTip] = []
+        if camera.shutter > 1.0 / 30, level.shake >= 1 {
+            tips.append(.init(id: "shake", icon: "hand.raised", title: "Hold steady",
+                              detail: "Elbows tight to your body, breathe out, and press the shutter gently. Slow shutter blurs with any movement: lean on a wall or use the 2 s timer."))
+        }
+        if sc.faces > 0, sc.backlit {
+            tips.append(.init(id: "backlit", icon: "sun.max.trianglebadge.exclamationmark", title: "Face is in shadow",
+                              detail: "The light is behind your subject. Turn them so the light falls on their face, or step out of the sun. Quick fix: brighten the exposure.", action: "+1 EV"))
+        }
+        if sc.highlights > 0.07 {
+            tips.append(.init(id: "highlights", icon: "sun.max.fill", title: "Bright areas are washing out",
+                              detail: "Tap the brightest part (sky, window, lamp) so the camera meters for it, or darken the exposure. Zebra shows what is blown.", action: "−0.7 EV"))
+        }
+        if abs(level.angle) > 2.5, abs(level.angle) < 15 {
+            tips.append(.init(id: "tilt", icon: "level", title: "Straighten the horizon",
+                              detail: "Tilt the phone until the centre line turns yellow. A crooked horizon or wall is the most common flaw in an otherwise good photo."))
+        }
+        if sc.faces > 0, sc.faceHeight < 0.14, camera.zoom < 2 {
+            tips.append(.init(id: "far", icon: "person.crop.square", title: "Subject is small in the frame",
+                              detail: "Step closer or zoom to 2×: it flatters faces more than a wide lens up close. Fill the frame, then shoot.", action: "2×"))
+        }
+        if sc.faces > 0, sc.faceHeight >= 0.14, sc.faceCenterY < 0.5 || sc.faceCenterY > 0.82 {
+            tips.append(.init(id: "eyes", icon: "viewfinder", title: "Place the eyes on the top third",
+                              detail: "Move so their eyes sit near the upper grid line. It gives a balanced portrait with a little room above the head."))
+        }
+        if sc.luma < 0.14 || sc.shadows > 0.6, camera.shutter > 1.0 / 20 || sc.luma < 0.1 {
+            tips.append(.init(id: "dark", icon: "moon.stars", title: "Very low light",
+                              detail: "Switch to NIGHT mode and rest the phone on something solid. Add any light you can: a lamp, a screen, a window. Noise grows fast at high ISO."))
+        }
+        if camera.zoom >= 3, camera.shutter > 1.0 / 60 {
+            tips.append(.init(id: "zoomshake", icon: "binoculars", title: "Zoomed in: shake shows more",
+                              detail: "Long zoom magnifies hand shake. Brace the phone, or step closer and use 1×–2× instead."))
+        }
+        return tips.first { !dismissedTips.contains($0.id) }
+    }
+    /// The engine's stable recommendation, resolved to a real starter preset.
+    private var presetAdvice: (preset: CamPreset, why: String)? {
+        guard let a = camera.advice, let p = starters.first(where: { $0.preset.name == a.name })?.preset else { return nil }
+        return (p, a.why)
+    }
+    private func presetCard(_ advice: (preset: CamPreset, why: String)) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "wand.and.stars").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.gold)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("TRY PRESET · \(advice.preset.name.uppercased())").font(.system(size: 10, weight: .heavy)).tracking(0.4).foregroundStyle(.white).lineLimit(1)
+                Text(advice.why).font(.system(size: 10, weight: .medium)).foregroundStyle(.white.opacity(0.65))
+            }
+            Spacer(minLength: 4)
+            Button { haptic(.medium); applyPreset(advice.preset); dismissedTips.insert("preset") } label: {
+                Text("USE").font(.system(size: 10, weight: .heavy)).foregroundStyle(.black).padding(.horizontal, 12).frame(height: 26).background(Capsule().fill(Theme.gold))
+            }.buttonStyle(PressStyle())
+            Button { haptic(.soft); dismissedTips.insert("preset") } label: {
+                Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.white.opacity(0.6)).frame(width: 24, height: 26)
+            }.buttonStyle(PressStyle())
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.gold.opacity(0.35), lineWidth: 0.8))
+    }
+    private func applyCoach(_ tip: CoachTip) {
+        haptic(.medium)
+        switch tip.id {
+        case "backlit": camera.setBias(min(camera.exposureBias + 1, 2))
+        case "highlights": camera.setBias(max(camera.exposureBias - 0.7, -2))
+        case "far": camera.setZoom(2)
+        default: break
+        }
+        dismissedTips.insert(tip.id)
+    }
+    private func coachCard(_ tip: CoachTip) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: tip.icon).font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.gold).frame(width: 22)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(tip.title.uppercased()).font(.system(size: 10, weight: .heavy)).tracking(0.6).foregroundStyle(.white)
+                Text(tip.detail).font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.78)).fixedSize(horizontal: false, vertical: true)
+                if let a = tip.action {
+                    Button { applyCoach(tip) } label: {
+                        Text("APPLY  \(a)").font(.system(size: 10, weight: .heavy)).foregroundStyle(.black)
+                            .padding(.horizontal, 12).frame(height: 26).background(Capsule().fill(Theme.gold))
+                    }.buttonStyle(PressStyle()).padding(.top, 3)
+                }
+            }
+            Spacer(minLength: 0)
+            Button { haptic(.soft); dismissedTips.insert(tip.id) } label: {
+                Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.white.opacity(0.6)).frame(width: 26, height: 26)
+            }.buttonStyle(PressStyle())
+        }
+        .padding(10)
+        .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.gold.opacity(0.35), lineWidth: 0.8))
+        .animation(.easeOut(duration: 0.2), value: tip)
+    }
     private var showShake: Bool { camera.shutter > 1.0 / 50 || ["NIGHT", "TRAIL", "LONG", "INTERVAL"].contains(mode) }
     private func syncExtras() { camera.setLookExtras(grain: Float(extraGrain), glow: Float(extraGlow), leak: leakKind, dust: Float(extraDust)) }
     private var showLoupe: Bool { drawer == .manual && dial == .focus && !uiHidden }
@@ -407,7 +509,7 @@ struct CameraView: View {
         camera.meteringEnabled = drawer == .manual && !uiHidden
         camera.magnifierEnabled = drawer == .manual && dial == .focus && !uiHidden
     }
-    private var needMotion: Bool { gridStyle > 0 || showShake || steadyWait }
+    private var needMotion: Bool { gridStyle > 0 || showShake || steadyWait || coachOn }
     private func syncMotion() { if needMotion && scenePhase == .active { level.start() } else { level.stop() } }
     /// After the resolution changes, keep the frame rate on one the new resolution supports.
     private func clampFrameRate() {
@@ -511,6 +613,7 @@ struct CameraView: View {
             .onChange(of: nightSeconds) { new in camera.nightSeconds = new }
             .onChange(of: extraGrain) { _ in syncExtras() }
             .onChange(of: suggestOn) { new in camera.suggestionsEnabled = new }
+            .onChange(of: coachOn) { new in camera.coachEnabled = new; dismissedTips = [] }
             .onChange(of: camera.message) { new in
                 guard new != nil else { return }
                 Task { try? await Task.sleep(nanoseconds: 3_500_000_000); camera.message = nil }
@@ -559,7 +662,7 @@ struct CameraView: View {
             .onChange(of: peaking) { _ in syncAnalysis() }
             .onChange(of: burstOn) { new in camera.burstEnabled = new }
             .onChange(of: camera.running) { running in
-                if running, !restoredSettings { restoredSettings = true; camera.restoreSavedSettings(); camera.geotagEnabled = geotag; camera.focusStackMerge = focusStack; syncAnalysis() }
+                if running, !restoredSettings { restoredSettings = true; camera.restoreSavedSettings(); camera.geotagEnabled = geotag; camera.focusStackMerge = focusStack; camera.coachEnabled = coachOn; syncAnalysis() }
                 if running, pendingSelfie { pendingSelfie = false; if !camera.isFront { camera.flipCamera() } }
             }
             .onChange(of: videoCodec) { new in camera.videoCodec = new }
@@ -744,6 +847,8 @@ struct CameraView: View {
                             Spacer()
                         }.transition(.opacity)
                     }
+                    if coachOn, !isVideo, !dismissedTips.contains("preset"), let adv = presetAdvice, adv.preset.name != activePresetName { presetCard(adv).transition(.opacity) }
+                    if coachOn, !isVideo, let tip = coachTip { coachCard(tip).transition(.opacity.combined(with: .move(edge: .top))) }
                     if showHistogram { HStack { HistogramPanel(model: camera.hist, rgb: $histRGB); Spacer() } }
                     if showWaveform { HStack { WaveformPanel(model: camera.hist); Spacer() } }
                     if showLoupe {
@@ -1362,7 +1467,7 @@ struct CameraView: View {
     private func resetAll() {
         haptic(.medium)
         lookRaw = Look.original.rawValue; lookStrength = 1
-        peaking = false; zebra = false; showHistogram = false; falseColor = false; showWaveform = false; infoOverlay = false; focusBracketOn = false
+        peaking = false; zebra = false; showHistogram = false; falseColor = false; showWaveform = false; infoOverlay = false; coachOn = true; dismissedTips = []; focusBracketOn = false
         burstOn = false; bracketOn = false; hdrOn = false; frameOn = false; addTimestamp = false
         timerDelay = 0; gridStyle = 1; aspect = "16:9"
         portraitBlur = 0.6; trailSeconds = 10; intervalEvery = 5; intervalShots = 25
@@ -1548,6 +1653,7 @@ struct CameraView: View {
                     toggleChip("paintpalette", "FALSE COLOR", $falseColor)
                     toggleChip("hand.raised", "WAIT FOR STEADY", $steadyWait)
                     toggleChip("sparkles", "LOOK SUGGESTIONS", $suggestOn)
+                    toggleChip("lightbulb", "PHOTO COACH", $coachOn)
                 }
                 toolSection("SKY MAP") {
                     toggleChip("sparkles", "CONSTELLATIONS", $skyMap)
