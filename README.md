@@ -1,4 +1,4 @@
-# Lumenor
+# Aperio
 
 Native SwiftUI camera app for iPhone, built on AVFoundation.
 
