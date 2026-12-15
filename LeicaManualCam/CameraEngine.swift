@@ -6,6 +6,7 @@ import CoreImage.CIFilterBuiltins
 import Vision
 import AVKit
 import ImageIO
+import CoreLocation
 
 final class CameraEngine: NSObject, ObservableObject {
     let session = AVCaptureSession()
@@ -23,6 +24,12 @@ final class CameraEngine: NSObject, ObservableObject {
     var peakingEnabled = false
     var zebraEnabled = false
     var histogramEnabled = false
+    var falseColorEnabled = false
+    var waveformEnabled = false
+    /// Tag saved photos with the current location (needs the Location permission).
+    var geotagEnabled = false { didSet { geo.set(active: geotagEnabled) } }
+    private let geo = GeoTagger()
+    @Published var focusBracketing = false
     var lookStrength: Float = 1
     var frameStyle = 0
     var burstEnabled = false
@@ -112,6 +119,12 @@ final class CameraEngine: NSObject, ObservableObject {
     var hdrMerge = false
     private var hdrFrames: [CIImage] = []
     private var hdrCollecting = false
+    /// Focus bracket frames waiting to be merged into one sharp photo.
+    private var focusFrames: [CIImage] = []
+    private var focusStackCollecting = false
+    private var focusTarget = 5
+    /// Merge focus-bracket frames into a single sharp photo instead of saving each one.
+    var focusStackMerge = true
     private let hdrTarget = 3
     var trailAverage = false
     var loupeHandler: ((CGImage?) -> Void)?
@@ -166,7 +179,7 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published var captured = false
     @Published var supportsRAW = false
     @Published var rawEnabled = false
-    @Published var flashMode = "AUTO"
+    @Published var flashMode = "AUTO" { didSet { UserDefaults.standard.set(flashMode, forKey: "saved_flash") } }
     @Published var flashAvailable = false
     @Published var isRecording = false
     @Published var slowMotionSupported = false
@@ -184,9 +197,9 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published var torchOn = false
     @Published var has48MP = false
     @Published var photoResolutionMP = 12
-    @Published var photoFormat = "HEIF"
-    @Published var videoResolution = "4K UHD"
-    @Published var videoFPS = 30
+    @Published var photoFormat = "HEIF" { didSet { UserDefaults.standard.set(photoFormat, forKey: "saved_format") } }
+    @Published var videoResolution = "4K UHD" { didSet { UserDefaults.standard.set(videoResolution, forKey: "saved_vres") } }
+    @Published var videoFPS = 30 { didSet { UserDefaults.standard.set(videoFPS, forKey: "saved_fps") } }
     @Published var slowMotionFPS = 120
     @Published var supportedVideoResolutions: [String] = ["4K UHD", "HD"]
     @Published var supportedFrameRates: [Int] = [24, 30, 60]
@@ -579,6 +592,14 @@ final class CameraEngine: NSObject, ObservableObject {
         }
     }
     /// Back to defaults: everything automatic, 1x, HEIF 12 MP, flash auto, torch off.
+    /// Brings back the last-used format, flash and video settings once the camera reports what it supports.
+    func restoreSavedSettings() {
+        let d = UserDefaults.standard
+        if let f = d.string(forKey: "saved_format"), f != photoFormat, f != "RAW" || supportsRAW { setPhotoFormat(f) }
+        if let f = d.string(forKey: "saved_flash"), flashAvailable, ["AUTO", "ON", "OFF"].contains(f) { flashMode = f }
+        if let r = d.string(forKey: "saved_vres"), supportedVideoResolutions.contains(r) { videoResolution = r }
+        if d.integer(forKey: "saved_fps") > 0 { let f = d.integer(forKey: "saved_fps"); if supportedFrameRates.contains(f) { videoFPS = f } }
+    }
     func resetCamera() {
         setAuto("EXP"); setAuto("FOCUS"); setAuto("WB")
         resetBias()
@@ -647,7 +668,7 @@ final class CameraEngine: NSObject, ObservableObject {
         // Snapshot UI state here; everything else happens off the main thread.
         let wantRAW = rawEnabled, wantJPEG = photoFormat == "JPEG"
         let use48 = photoResolutionMP >= 40 && !nightMode && !astroMode
-        let flash = flashMode, night = nightMode || astroMode, hdr = hdrCollecting, pano = panoramaMode, burst = burstEnabled, prio = qualityPriority
+        let flash = flashMode, night = nightMode || astroMode, hdr = hdrCollecting || focusStackCollecting, pano = panoramaMode, burst = burstEnabled, prio = qualityPriority
         let fullDims = fullPhotoDimensions, twelveDims = twelveMPDimensions
         queue.async {
             let codec: AVVideoCodecType = wantJPEG || !self.photoOutput.availablePhotoCodecTypes.contains(.hevc) ? .jpeg : .hevc
@@ -945,7 +966,10 @@ final class CameraEngine: NSObject, ObservableObject {
             self.saveToSession(result)
             PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
                 guard status == .authorized || status == .limited else { DispatchQueue.main.async { self.panoramaProcessing = false }; return }
-                PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest.creationRequestForAsset(from: result) }) { ok, _ in
+                PHPhotoLibrary.shared().performChanges({
+                    let request = PHAssetChangeRequest.creationRequestForAsset(from: result)
+                    request.location = self.geo.current
+                }) { ok, _ in
                     DispatchQueue.main.async {
                         self.panoramaShotCount = 0
                         self.panoramaProcessing = false
@@ -987,6 +1011,7 @@ final class CameraEngine: NSObject, ObservableObject {
             PHPhotoLibrary.shared().performChanges({
                 let request = PHAssetCreationRequest.forAsset()
                 request.addResource(with: .photo, data: data, options: nil)
+                request.location = self.geo.current
             }) { ok, _ in DispatchQueue.main.async { self.captured = ok; self.isSaving = false; self.message = ok ? message : "Could not save photo" } }
         }
     }
@@ -1026,7 +1051,7 @@ final class CameraEngine: NSObject, ObservableObject {
 extension CameraEngine: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         // Instant feedback: the small preview that comes with the photo is shown while the full image is processed.
-        if !photo.isRawPhoto, !nightMode, !astroMode, !panoramaMode, !hdrCollecting, let p = photo.previewCGImageRepresentation() {
+        if !photo.isRawPhoto, !nightMode, !astroMode, !panoramaMode, !hdrCollecting, !focusStackCollecting, let p = photo.previewCGImageRepresentation() {
             let raw = (photo.metadata[kCGImagePropertyOrientation as String] as? UInt32) ?? 1
             let orientation: UIImage.Orientation
             switch CGImagePropertyOrientation(rawValue: raw) ?? .up {
@@ -1063,6 +1088,14 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
             let n = hdrFrames.count
             DispatchQueue.main.async { self.message = n < self.hdrTarget ? "HDR · \(n)/\(self.hdrTarget)" : "Merging HDR…" }
             if n >= hdrTarget { hdrCollecting = false; let f = hdrFrames; hdrFrames = []; mergeHDR(f) }
+            return
+        }
+        if focusStackCollecting {
+            guard !photo.isRawPhoto, let frame = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return }
+            focusFrames.append(frame)
+            let n = focusFrames.count
+            DispatchQueue.main.async { self.message = n < self.focusTarget ? "Focus stack · \(n)/\(self.focusTarget)" : "Merging focus stack…" }
+            if n >= focusTarget { focusStackCollecting = false; let f = focusFrames; focusFrames = []; mergeHDR(f, focus: true) }
             return
         }
         if panoramaMode {
@@ -1116,7 +1149,10 @@ extension CameraEngine: AVCapturePhotoCaptureDelegate {
         }
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else { return }
-            PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest.creationRequestForAsset(from: finalImage) }) { ok, _ in
+            PHPhotoLibrary.shared().performChanges({
+                let request = PHAssetChangeRequest.creationRequestForAsset(from: finalImage)
+                request.location = self.geo.current
+            }) { ok, _ in
                 DispatchQueue.main.async { self.captured = ok; self.isSaving = false; self.message = ok ? savedMessage : "Could not save photo" }
             }
         }
@@ -1160,17 +1196,20 @@ extension CameraEngine: AVCaptureFileOutputRecordingDelegate {
 }
 
 extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
-    func setAnalysis(peaking: Bool, zebra: Bool, histogram: Bool) {
+    func setAnalysis(peaking: Bool, zebra: Bool, histogram: Bool, falseColor: Bool = false, waveform: Bool = false) {
         peakingEnabled = peaking; zebraEnabled = zebra; histogramEnabled = histogram
-        if !peaking && !zebra { DispatchQueue.main.async { self.overlayHandler?(nil) } }
+        falseColorEnabled = falseColor; waveformEnabled = waveform
+        if !peaking && !zebra && !falseColor { DispatchQueue.main.async { self.overlayHandler?(nil) } }
         if !histogram { DispatchQueue.main.async { self.hist.data = HistogramModel.Data() } }
+        if !waveform { DispatchQueue.main.async { self.hist.wave = [] } }
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let look = previewLook
         let needLook = !compareRaw && !videoMode && thermalLevel < 2 && (look != .original || LookProcessor.hasExtras)
-        let needOverlay = peakingEnabled || zebraEnabled
-        guard isForeground, Date() >= pauseFramesUntil, !isRecording, needLook || needOverlay || histogramEnabled || trailActive || thumbCompletion != nil || magnifierEnabled || wbPickPoint != nil || suggestionsEnabled || snapshotRequested || clearOverlayAfterSwap || panoSweeping,
+        let needOverlay = peakingEnabled || zebraEnabled || falseColorEnabled
+        let needScopes = histogramEnabled || waveformEnabled
+        guard isForeground, Date() >= pauseFramesUntil, !isRecording, needLook || needOverlay || needScopes || trailActive || thumbCompletion != nil || magnifierEnabled || wbPickPoint != nil || suggestionsEnabled || snapshotRequested || clearOverlayAfterSwap || panoSweeping,
               let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         frameCounter &+= 1
         if panoSweeping { handlePanoFrame(buffer); return }
@@ -1213,7 +1252,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
                 DispatchQueue.main.async { [weak self] in self?.loupeHandler?(cg) }
             }
         }
-        if !(needLook || needOverlay || histogramEnabled || trailActive) { return }
+        if !(needLook || needOverlay || needScopes || trailActive) { return }
         if trailActive { handleTrailFrame(buffer); return }
         var image = CIImage(cvPixelBuffer: buffer).oriented(frameOrientation())
         let scale = previewMaxWidth / max(image.extent.width, 1)
@@ -1234,6 +1273,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
             DispatchQueue.main.async { [weak self] in self?.overlayHandler?(cg) }
         }
         if histogramEnabled, frameCounter % 3 == 0 { updateHistogram(image) }
+        if waveformEnabled, frameCounter % 3 == 1 { updateWaveform(image) }
     }
 
     /// Focus peaking: marks only the sharpest edges. The threshold follows the picture's own average edge strength, so noise,
@@ -1254,7 +1294,10 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
         let image = full.transformed(by: CGAffineTransform(scaleX: 0.6, y: 0.6))   // overlay is stretched back over the preview, so a smaller image is plenty
         let luma = image.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0.0])
         var result: CIImage?
-        if peakingEnabled { result = CameraEngine.peakingMask(luma) }
+        if falseColorEnabled {
+            result = luma.applyingFilter("CIColorMap", parameters: ["inputGradientImage": CameraEngine.falseColorGradient])
+        }
+        if peakingEnabled { let m = CameraEngine.peakingMask(luma); result = result.map { m.composited(over: $0) } ?? m }
         if zebraEnabled {
             let zebra = luma.applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": CIVector(x: 0, y: 0, z: 0, w: 0),
@@ -1265,6 +1308,50 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
             result = result.map { zebra.composited(over: $0) } ?? zebra
         }
         return result?.cropped(to: image.extent)
+    }
+
+    /// Exposure false color (like a cine monitor): purple/blue = crushed shadows, green = middle grey, pink = skin-tone
+    /// range, yellow/orange/red = highlights about to clip. Everything else stays grey.
+    static let falseColorGradient: CIImage = {
+        let w = 256
+        var px = [UInt8](repeating: 255, count: w * 4)
+        func set(_ i: Int, _ r: Int, _ g: Int, _ b: Int) { px[i * 4] = UInt8(r); px[i * 4 + 1] = UInt8(g); px[i * 4 + 2] = UInt8(b) }
+        for i in 0..<w {
+            let v = Double(i) / 255
+            switch v {
+            case ..<0.04: set(i, 120, 40, 170)
+            case ..<0.12: set(i, 40, 80, 220)
+            case 0.42..<0.50: set(i, 40, 200, 80)
+            case 0.54..<0.66: set(i, 245, 150, 175)
+            case 0.86..<0.93: set(i, 250, 230, 40)
+            case 0.93..<0.98: set(i, 255, 140, 20)
+            case 0.98...: set(i, 255, 20, 20)
+            default: set(i, i, i, i)
+            }
+        }
+        let provider = CGDataProvider(data: Data(px) as CFData)!
+        let cg = CGImage(width: w, height: 1, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                         bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+        return CIImage(cgImage: cg)
+    }()
+
+    /// Luma waveform: brightness (up) against position across the frame (right), 64 columns × 36 rows of samples.
+    private func updateWaveform(_ full: CIImage) {
+        let cols = 64, rows = 36
+        let e = full.extent
+        guard e.width > 1, e.height > 1 else { return }
+        let small = full.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY))
+            .transformed(by: CGAffineTransform(scaleX: CGFloat(cols) / e.width, y: CGFloat(rows) / e.height))
+        var buf = [UInt8](repeating: 0, count: cols * rows * 4)
+        LookProcessor.context.render(small, toBitmap: &buf, rowBytes: cols * 4, bounds: CGRect(x: 0, y: 0, width: cols, height: rows),
+                                     format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        var out = [Float](repeating: 0, count: cols * rows)
+        for i in 0..<(cols * rows) {
+            let r = Float(buf[i * 4]), g = Float(buf[i * 4 + 1]), b = Float(buf[i * 4 + 2])
+            let col = i % cols, row = i / cols
+            out[col * rows + row] = (0.299 * r + 0.587 * g + 0.114 * b) / 255
+        }
+        DispatchQueue.main.async { [weak self] in self?.hist.wave = out }
     }
 
     private func updateHistogram(_ full: CIImage) {
@@ -1331,13 +1418,19 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
             return f
         }
     }
-    private func mergeHDR(_ frames: [CIImage]) {
+    /// Exposure fusion for HDR, or sharpness fusion (focus stacking) when `focus` is true: per pixel, the frame that is better wins.
+    private func mergeHDR(_ frames: [CIImage], focus: Bool = false) {
         DispatchQueue.global(qos: .userInitiated).async {
             let mid = frames.count / 2
             let aligned = self.alignFrames(frames, reference: mid)
             let full = aligned[mid].extent
             func weight(_ img: CIImage) -> CIImage {
                 let gray = img.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0.0])
+                if focus {   // local edge strength = how in-focus this area is
+                    return gray.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 0.8]).cropped(to: full)
+                        .applyingFilter("CIEdges", parameters: [kCIInputIntensityKey: 3.0])
+                        .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 6]).cropped(to: full)
+                }
                 let poly = CIVector(x: 0, y: 4, z: -4, w: 0)   // 4L(1-L): best exposed near mid-grey
                 return gray.applyingFilter("CIColorPolynomial", parameters: [
                     "inputRedCoefficients": poly, "inputGreenCoefficients": poly, "inputBlueCoefficients": poly,
@@ -1359,7 +1452,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
                 add.inputImage = scaled(w, 0.5); add.backgroundImage = scaled(bestW.applyingFilter("CIColorInvert"), 0.5)
                 let sum = (add.outputImage ?? w).cropped(to: full)          // = 0.5 + 0.5 (w - bestW)
                 var mask = scaled(sum, 40, bias: 0.5 - 20)
-                mask = mask.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 14]).cropped(to: full)
+                mask = mask.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: focus ? 5 : 14]).cropped(to: full)
                 let blend = CIFilter.blendWithMask()
                 blend.inputImage = f; blend.backgroundImage = best; blend.maskImage = mask
                 best = (blend.outputImage ?? best).cropped(to: full)
@@ -1367,7 +1460,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
                 lighten.inputImage = w; lighten.backgroundImage = bestW
                 bestW = (lighten.outputImage ?? bestW).cropped(to: full)
             }
-            self.finishStill(best, savedMessage: "HDR photo saved")
+            self.finishStill(best, savedMessage: focus ? "Focus-stacked photo saved" : "HDR photo saved")
         }
     }
 
@@ -1874,6 +1967,37 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + Double(evs.count) * 1.0 + 0.3) { self.setBias(original) }
     }
 
+    /// Five shots with the lens stepped from close to far (manual focus), then restores your focus. Each frame is saved
+    /// separately so they can be stacked in an editor.
+    func focusBracket(count: Int = 5) {
+        guard let d = device, d.isLockingFocusWithCustomLensPositionSupported, !focusBracketing else {
+            message = "Focus bracketing needs a camera with manual focus"; return
+        }
+        let wasAuto = autoFocus, original = focus
+        focusBracketing = true; message = focusStackMerge ? "Focus stack · hold still" : "Focus bracket · hold still"
+        let merging = focusStackMerge && !hdrCollecting
+        if merging { focusFrames = []; focusTarget = count; focusStackCollecting = true; rawEnabled = false }
+        for i in 0..<count {
+            let pos = count > 1 ? Float(i) / Float(count - 1) : 0.5
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 1.3) {
+                self.setFocus(pos)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { self.capture() }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(count) * 1.3 + (merging ? 1.0 : 0.3)) {
+            if wasAuto { self.setAuto("FOCUS") } else { self.setFocus(original) }
+            self.focusBracketing = false
+        }
+        if merging {   // watchdog: a frame that never arrives must not leave the camera stuck collecting
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(count) * 1.3 + 6) {
+                guard self.focusStackCollecting else { return }
+                self.focusStackCollecting = false
+                let f = self.focusFrames; self.focusFrames = []
+                if f.count >= 2 { self.mergeHDR(f, focus: true) } else { self.isSaving = false; self.message = "Focus stack failed — try again" }
+            }
+        }
+    }
+
     func burst(count: Int = 5) {
         for i in 0..<count { DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.2) { self.capture() } }
     }
@@ -1908,4 +2032,25 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
 final class HistogramModel: ObservableObject {
     struct Data { var luma: [Float] = [], r: [Float] = [], g: [Float] = [], b: [Float] = [], hi: Float = 0, lo: Float = 0 }
     @Published var data = Data()
+    /// Waveform samples, column-major (64 columns × 36 rows), brightness 0…1.
+    @Published var wave: [Float] = []
+}
+
+/// Keeps a recent location while photo tagging is on.
+final class GeoTagger: NSObject, CLLocationManagerDelegate {
+    private let manager = CLLocationManager()
+    private(set) var current: CLLocation?
+    override init() { super.init(); manager.delegate = self; manager.desiredAccuracy = kCLLocationAccuracyHundredMeters }
+    func set(active: Bool) {
+        DispatchQueue.main.async {
+            if active {
+                if self.manager.authorizationStatus == .notDetermined { self.manager.requestWhenInUseAuthorization() }
+                self.manager.startUpdatingLocation()
+            } else { self.manager.stopUpdatingLocation(); self.current = nil }
+        }
+    }
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) { current = locations.last }
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        if manager.authorizationStatus == .authorizedWhenInUse || manager.authorizationStatus == .authorizedAlways { manager.startUpdatingLocation() }
+    }
 }

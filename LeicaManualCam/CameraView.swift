@@ -145,6 +145,61 @@ private struct HistogramPanel: View {
     }
 }
 
+/// Luma waveform: left-to-right is position across the frame, height is brightness.
+private struct WaveformPanel: View {
+    @ObservedObject var model: HistogramModel
+    var body: some View {
+        Canvas { ctx, size in
+            let w = model.wave, cols = 64, rows = 36
+            guard w.count == cols * rows else { return }
+            let cw = size.width / CGFloat(cols)
+            for g in [0.25, 0.5, 0.75] {
+                var line = Path(); let y = size.height * (1 - g)
+                line.move(to: CGPoint(x: 0, y: y)); line.addLine(to: CGPoint(x: size.width, y: y))
+                ctx.stroke(line, with: .color(.white.opacity(0.15)), lineWidth: 0.5)
+            }
+            var dots = Path()
+            for c in 0..<cols {
+                for r in 0..<rows {
+                    let v = CGFloat(w[c * rows + r])
+                    dots.addRect(CGRect(x: CGFloat(c) * cw, y: size.height * (1 - v) - 0.5, width: max(1, cw - 0.5), height: 1.2))
+                }
+            }
+            ctx.fill(dots, with: .color(Color.green.opacity(0.35)))
+        }
+        .frame(width: 128, height: 52)
+        .padding(6)
+        .background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .opacity(model.wave.isEmpty ? 0 : 1)
+    }
+}
+
+/// Live readout: approximate full-frame focal length, exposure value, battery and free storage.
+private struct ShotInfoBar: View {
+    var zoom: CGFloat, iso: Float, shutter: Double, bias: Float
+    private static func readDevice() -> (battery: Int?, freeGB: Double?) {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let b = UIDevice.current.batteryLevel
+        let free = (try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
+        return (b >= 0 ? Int(b * 100) : nil, free.map { Double($0) / 1_000_000_000 })
+    }
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 10)) { _ in
+            let dev = Self.readDevice()
+            // Exposure value at ISO 100, assuming the main lens' f/1.8.
+            let ev = log2(1.8 * 1.8 / max(shutter, 1e-5)) - log2(Double(max(iso, 25)) / 100) + Double(bias)
+            HStack(spacing: 8) {
+                Text("≈\(Int((24 * zoom).rounded())) mm")
+                Text(String(format: "EV %.1f", ev))
+                if let b = dev.battery { Label("\(b)%", systemImage: b < 20 ? "battery.25" : "battery.75").labelStyle(.titleAndIcon) }
+                if let g = dev.freeGB { Text(g >= 10 ? "\(Int(g)) GB free" : String(format: "%.1f GB free", g)) }
+            }
+            .font(.system(size: 10, weight: .bold).monospacedDigit()).foregroundStyle(.white.opacity(0.85))
+            .padding(.horizontal, 10).frame(height: 24).background(.black.opacity(0.5), in: Capsule())
+        }
+    }
+}
+
 /// Steadiness indicator for slow shutter speeds.
 private struct ShakeBadge: View {
     @ObservedObject var level: LevelMonitor
@@ -230,6 +285,12 @@ struct CameraView: View {
     @AppStorage("peaking") private var peaking = false
     @AppStorage("zebra") private var zebra = false
     @AppStorage("histogram") private var showHistogram = false
+    @AppStorage("falseColor") private var falseColor = false
+    @AppStorage("waveform") private var showWaveform = false
+    @AppStorage("geotag") private var geotag = false
+    @AppStorage("infoOverlay") private var infoOverlay = false
+    @AppStorage("focusBracket") private var focusBracketOn = false
+    @AppStorage("focusStack") private var focusStack = true
     @AppStorage("burst") private var burstOn = false
     @AppStorage("frameOn") private var frameOn = false
     @AppStorage("bracket") private var bracketOn = false
@@ -264,6 +325,7 @@ struct CameraView: View {
     @State private var showNightSheet = false
     @AppStorage("suggest") private var suggestOn = true
     @State private var histRGB = false
+    @State private var restoredSettings = false
     @State private var waitingSteady = false
     @State private var pickingWB = false
     @State private var showPDF = false
@@ -290,6 +352,8 @@ struct CameraView: View {
         }.buttonStyle(PressStyle())
     }
     @State private var presetCategory = "FOOD"
+    @State private var lookSearch = ""
+    @State private var presetSearch = ""
     private var showShake: Bool { camera.shutter > 1.0 / 50 || ["NIGHT", "TRAIL", "LONG", "INTERVAL"].contains(mode) }
     private func syncExtras() { camera.setLookExtras(grain: Float(extraGrain), glow: Float(extraGlow), leak: leakKind, dust: Float(extraDust)) }
     private var showLoupe: Bool { drawer == .manual && dial == .focus && !uiHidden }
@@ -383,7 +447,7 @@ struct CameraView: View {
         default: break
         }
     }
-    private func syncAnalysis() { camera.setAnalysis(peaking: peaking, zebra: zebra, histogram: showHistogram) }
+    private func syncAnalysis() { camera.setAnalysis(peaking: peaking, zebra: zebra, histogram: showHistogram, falseColor: falseColor, waveform: showWaveform) }
     private var isVideo: Bool { videoModes.contains(mode) }
 
     private var isFull: Bool { aspect == "16:9" }
@@ -459,6 +523,10 @@ struct CameraView: View {
             .onChange(of: drawer) { d in syncMetering(); if d == .looks { refreshThumbs() } }
             .onChange(of: lookRaw) { _ in camera.previewLook = look }
             .onChange(of: showHistogram) { _ in syncAnalysis() }
+            .onChange(of: falseColor) { _ in syncAnalysis() }
+            .onChange(of: showWaveform) { _ in syncAnalysis() }
+            .onChange(of: geotag) { new in camera.geotagEnabled = new }
+            .onChange(of: focusStack) { new in camera.focusStackMerge = new }
             .onChange(of: skyMap) { _ in syncSky() }
             .onChange(of: quality) { new in camera.qualityPriority = new }
             .onChange(of: astroSeconds) { new in camera.astroSeconds = new }
@@ -491,6 +559,7 @@ struct CameraView: View {
             .onChange(of: peaking) { _ in syncAnalysis() }
             .onChange(of: burstOn) { new in camera.burstEnabled = new }
             .onChange(of: camera.running) { running in
+                if running, !restoredSettings { restoredSettings = true; camera.restoreSavedSettings(); camera.geotagEnabled = geotag; camera.focusStackMerge = focusStack; syncAnalysis() }
                 if running, pendingSelfie { pendingSelfie = false; if !camera.isFront { camera.flipCamera() } }
             }
             .onChange(of: videoCodec) { new in camera.videoCodec = new }
@@ -659,6 +728,7 @@ struct CameraView: View {
                             .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(accent, lineWidth: 1))
                             .padding(4).background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     }
+                    if infoOverlay { HStack { ShotInfoBar(zoom: camera.zoom, iso: camera.iso, shutter: camera.shutter, bias: camera.exposureBias); Spacer() } }
                     if showShake { HStack { ShakeBadge(level: level); Spacer() } }
                     if suggestOn, let sug = camera.suggestedLook, sug != lookRaw, !isVideo, let suggested = Look(rawValue: sug) {
                         HStack {
@@ -675,6 +745,7 @@ struct CameraView: View {
                         }.transition(.opacity)
                     }
                     if showHistogram { HStack { HistogramPanel(model: camera.hist, rgb: $histRGB); Spacer() } }
+                    if showWaveform { HStack { WaveformPanel(model: camera.hist); Spacer() } }
                     if showLoupe {
                         LoupeView(engine: camera).frame(width: 120, height: 120)
                             .overlay(RoundedRectangle(cornerRadius: 14).stroke(accent, lineWidth: 1.5))
@@ -979,11 +1050,28 @@ struct CameraView: View {
     private var sliderMaxLabel: String { switch dial { case .exp: return "+3"; case .iso: return "3200"; case .shutter: return "1s"; case .focus: return "∞"; case .wb: return "9000K"; case .tint: return "+150" } }
 
     // MARK: Looks
+    private func searchField(_ text: Binding<String>, _ prompt: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted)
+            TextField("", text: text, prompt: Text(prompt).foregroundColor(Theme.muted))
+                .font(.system(size: 12, weight: .medium)).foregroundStyle(.white)
+                .textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.search)
+            if !text.wrappedValue.isEmpty {
+                Button { text.wrappedValue = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 13)).foregroundStyle(Theme.muted) }
+            }
+        }
+        .padding(.horizontal, 10).frame(height: 30)
+        .background(Capsule().fill(Color.white.opacity(0.08)))
+    }
     private var lookPicker: some View {
         VStack(spacing: 6) {
+            searchField($lookSearch, "Search looks").padding(.horizontal, 14)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(orderedLooks, id: \.self) { item in
+                    if !lookSearch.isEmpty && searchedLooks.isEmpty {
+                        Text("No looks match “\(lookSearch)”").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.muted).frame(height: 52)
+                    }
+                    ForEach(searchedLooks, id: \.self) { item in
                         Button { haptic(.soft); withAnimation(.easeOut(duration: 0.15)) { look = item } } label: {
                             VStack(spacing: 6) {
                                 Group {
@@ -1022,6 +1110,10 @@ struct CameraView: View {
         }
     }
     private var favSet: Set<String> { Set(favRaw.split(separator: ",").map(String.init)) }
+    private var searchedLooks: [Look] {
+        let q = lookSearch.trimmingCharacters(in: .whitespaces).lowercased()
+        return q.isEmpty ? orderedLooks : orderedLooks.filter { $0.rawValue.lowercased().contains(q) || $0.blurb.lowercased().contains(q) }
+    }
     private var orderedLooks: [Look] {
         let f = favSet
         let rest = Look.allCases.filter { $0 != .original }
@@ -1062,6 +1154,8 @@ struct CameraView: View {
                 Spacer()
                 Button { resetAll() } label: { chip("arrow.counterclockwise", "RESET ALL") }.buttonStyle(PressStyle())
             }
+            searchField($presetSearch, "Search presets (food, night, rain…)")
+            if presetSearch.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(Self.presetCategories, id: \.self) { c in
@@ -1074,9 +1168,13 @@ struct CameraView: View {
                     }
                 }
             }
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(starters.filter { $0.cat == presetCategory }, id: \.preset.name) { item in
+                    if !presetSearch.isEmpty && presetMatches.isEmpty && myPresetMatches.isEmpty {
+                        Text("No presets match “\(presetSearch)”").font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.muted).frame(height: 30)
+                    }
+                    ForEach(presetMatches, id: \.preset.name) { item in
                         Button { applyPreset(item.preset) } label: { chip(presetIcon(item.preset), item.preset.name, highlighted: activePresetName == item.preset.name) }.buttonStyle(PressStyle())
                     }
                 }
@@ -1085,7 +1183,7 @@ struct CameraView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     Button { saveCurrentPreset() } label: { chip("plus", "SAVE CURRENT", highlighted: true) }.buttonStyle(PressStyle())
-                    ForEach(presets) { p in
+                    ForEach(myPresetMatches) { p in
                         Button { applyPreset(p) } label: { chip(presetIcon(p), p.name, highlighted: activePresetName == p.name) }.buttonStyle(PressStyle())
                             .contextMenu { Button("Delete", systemImage: "trash", role: .destructive) { presets = presets.filter { $0.id != p.id } } }
                     }
@@ -1098,7 +1196,17 @@ struct CameraView: View {
         .neuCard(22)
         .padding(.horizontal, 14)
     }
-    private static let presetCategories = ["FOOD", "PEOPLE", "INDOOR", "LANDSCAPE", "NIGHT", "STREET", "WEATHER", "CREATIVE", "PRO"]
+    /// Starter presets for the chosen category, or across all categories while searching (matches name or category).
+    private var presetMatches: [(cat: String, preset: CamPreset)] {
+        let q = presetSearch.trimmingCharacters(in: .whitespaces).lowercased()
+        if q.isEmpty { return starters.filter { $0.cat == presetCategory } }
+        return starters.filter { $0.preset.name.lowercased().contains(q) || $0.cat.lowercased().contains(q) || $0.preset.look.lowercased().contains(q) }
+    }
+    private var myPresetMatches: [CamPreset] {
+        let q = presetSearch.trimmingCharacters(in: .whitespaces).lowercased()
+        return q.isEmpty ? presets : presets.filter { $0.name.lowercased().contains(q) }
+    }
+    private static let presetCategories = ["FOOD", "PEOPLE", "INDOOR", "LANDSCAPE", "TRAVEL", "NIGHT", "STREET", "WEATHER", "CREATIVE", "PRO"]
     private var starters: [(cat: String, preset: CamPreset)] {
         func st(_ cat: String, _ name: String, _ look: Look, _ strength: Double, mode: String = "PHOTO", grid: Int = 1,
                 peaking: Bool = false, zebra: Bool = false, hist: Bool = false, frame: Bool = false,
@@ -1150,6 +1258,26 @@ struct CameraView: View {
             st("LANDSCAPE", "Panorama Landscape", .velvia, 0.7, mode: "PANO", grid: 1),
             st("LANDSCAPE", "Lake Reflections", .provia, 0.9, grid: 2, steady: true),
             st("LANDSCAPE", "Golden Fields", .sunkissed, 0.8, grid: 3, bias: -0.3),
+            st("LANDSCAPE", "Dramatic Clouds", .storm, 0.8, grid: 3, zebra: true, bias: -0.7),
+            st("LANDSCAPE", "Misty Mountains", .misty, 0.85, grid: 3, glow: 0.15, steady: true, bias: 0.3),
+            st("LANDSCAPE", "Rolling Hills", .vividSky, 0.75, grid: 3),
+            st("LANDSCAPE", "Coastal Cliffs", .beach, 0.8, grid: 3, bias: -0.3),
+            st("LANDSCAPE", "Starry Lake Night", .midnight, 0.8, mode: "NIGHT", grid: 3, steady: true),
+            st("LANDSCAPE", "Mono Landscape", .acros, 0.9, grid: 3, steady: true),
+            st("LANDSCAPE", "Tripod Landscape", .provia, 0.85, grid: 3, peaking: true, hist: true, steady: true),
+            // TRAVEL
+            st("TRAVEL", "Travel Everyday", .ektar, 0.75, grid: 3),
+            st("TRAVEL", "Travel Film", .portra, 0.85, grid: 3),
+            st("TRAVEL", "Old Town Streets", .classicChrome, 0.85, grid: 3),
+            st("TRAVEL", "Landmark & Monument", .provia, 0.85, grid: 3, steady: true),
+            st("TRAVEL", "Market & Street Food", .foodWarm, 0.8, grid: 1),
+            st("TRAVEL", "Beach Holiday", .beach, 0.9, grid: 3),
+            st("TRAVEL", "Tropical Colour", .vividSky, 0.85, grid: 3),
+            st("TRAVEL", "City Night Lights", .neon, 0.7, grid: 3, steady: true, bias: -0.3),
+            st("TRAVEL", "Temple & Heritage", .gold200, 0.8, grid: 2, steady: true),
+            st("TRAVEL", "Road Trip Window", .vintage70, 0.7, grid: 1, steady: true),
+            st("TRAVEL", "Group Selfie Trip", .astia, 0.75, grid: 1),
+            st("TRAVEL", "Quick Snap", .original, 1, grid: 0, burst: true),
             // NIGHT & LONG EXPOSURE
             // INDOOR (home, cafe, restaurant, office light)
             st("INDOOR", "Indoor · Warm Bulbs", .indoorTrue, 1, grid: 1, steady: true, bias: 0.3),
@@ -1222,7 +1350,11 @@ struct CameraView: View {
                                         "Wide Vista": "arrow.left.and.right", "Panorama Landscape": "pano", "Lake Reflections": "water.waves", "Golden Fields": "sun.haze", "Menu Shot · Delivery Apps": "fork.knife", "Flat Lay · Overhead": "square.grid.2x2", "45° Plated Dish": "fork.knife",
                                         "Dark & Moody Food": "moon.stars", "Rustic Table": "fork.knife", "Close-up Texture": "camera.macro", "Steam & Sizzle": "flame",
                                         "Drinks & Beverages": "cup.and.saucer", "Bakery & Desserts": "birthday.cake", "Pizza & Burgers": "flame",
-                                        "Packaged Food & Boxes": "shippingbox", "Kitchen Interior": "building.2", "Architecture": "building.2", "Tripod Sharp": "scope", "Desert Dunes": "sun.dust"]
+                                        "Packaged Food & Boxes": "shippingbox", "Kitchen Interior": "building.2", "Architecture": "building.2", "Tripod Sharp": "scope", "Desert Dunes": "sun.dust",
+                                        "Dramatic Clouds": "cloud.bolt", "Misty Mountains": "mountain.2", "Rolling Hills": "mountain.2", "Coastal Cliffs": "water.waves", "Starry Lake Night": "moon.stars",
+                                        "Mono Landscape": "circle.lefthalf.filled", "Tripod Landscape": "scope", "Travel Everyday": "airplane", "Travel Film": "film", "Old Town Streets": "building.columns",
+                                        "Landmark & Monument": "building.columns", "Market & Street Food": "fork.knife", "Beach Holiday": "beach.umbrella", "Tropical Colour": "leaf",
+                                        "City Night Lights": "building.2", "Temple & Heritage": "building.columns", "Road Trip Window": "car", "Group Selfie Trip": "person.2", "Quick Snap": "bolt.fill"]
         if let icon = byName[p.name] { return icon }
         switch p.mode { case "NIGHT": return "moon.stars"; case "TRAIL": return "car.rear.road.lane"; case "PORTRAIT": return "person.crop.circle"; default: return "camera.aperture" }
     }
@@ -1230,7 +1362,7 @@ struct CameraView: View {
     private func resetAll() {
         haptic(.medium)
         lookRaw = Look.original.rawValue; lookStrength = 1
-        peaking = false; zebra = false; showHistogram = false
+        peaking = false; zebra = false; showHistogram = false; falseColor = false; showWaveform = false; infoOverlay = false; focusBracketOn = false
         burstOn = false; bracketOn = false; hdrOn = false; frameOn = false; addTimestamp = false
         timerDelay = 0; gridStyle = 1; aspect = "16:9"
         portraitBlur = 0.6; trailSeconds = 10; intervalEvery = 5; intervalShots = 25
@@ -1361,6 +1493,12 @@ struct CameraView: View {
             "Misty Forest": "Mist · Shoot into the light with +0.3 EV, and use trees as layers for depth. Soft glow adds atmosphere.",
             "Soft Overcast": "Overcast · Flat light is great for even colour. +0.3 EV stops grey skies looking dull; keep the sky out of frame if it's bland.",
             "Harsh Sun Control": "Harsh sun · −0.7 EV protects highlights; zebra shows blown areas. Shoot in open shade or use side light.",
+            "Dramatic Clouds": "Dramatic sky · −0.7 EV keeps cloud detail; zebra shows blown whites. Tap the brightest cloud to set exposure.",
+            "Misty Mountains": "Mist · Use layers of ridges for depth, +0.3 EV keeps haze bright. Tripod recommended.",
+            "Tripod Landscape": "Tripod landscape · Peaking checks the sharp plane, histogram keeps highlights safe. Wait-for-steady is on.",
+            "Travel Everyday": "Travel · Punchy but natural colour for daily walking shots. Use the grid for straight horizons.",
+            "Landmark & Monument": "Landmarks · Keep verticals straight with the grid, wait for the crowd gap, and use the steady wait.",
+            "Quick Snap": "Quick snap · No look, burst on: fire first, pick the best frame later.",
             "Moving Clouds": "Moving clouds · Long mode averages the sky over time. Use a tripod and 10–30 seconds.",
             "Sunset After Rain": "After rain · Look for wet reflections and breaking light. −0.3 EV keeps the sky colour.",
             "Mountain Peaks": "Mountains · Use the telephoto for compression or 0.5× for scale. Golden-ratio guides help place the peak; wait for steady.",
@@ -1406,6 +1544,8 @@ struct CameraView: View {
                     toggleChip("scope", "PEAKING", $peaking)
                     toggleChip("circle.lefthalf.striped.horizontal", "ZEBRA", $zebra)
                     toggleChip("chart.bar.fill", "HISTOGRAM", $showHistogram)
+                    toggleChip("waveform", "WAVEFORM", $showWaveform)
+                    toggleChip("paintpalette", "FALSE COLOR", $falseColor)
                     toggleChip("hand.raised", "WAIT FOR STEADY", $steadyWait)
                     toggleChip("sparkles", "LOOK SUGGESTIONS", $suggestOn)
                 }
@@ -1421,20 +1561,24 @@ struct CameraView: View {
                 toolSection("MULTI-SHOT") {
                     toggleChip("square.stack.3d.down.right", "BURST ×5", $burstOn)
                     toggleChip("plusminus", "BRACKET ±2EV", $bracketOn)
+                    toggleChip("scope", "FOCUS BRACKET ×5", $focusBracketOn)
+                    toggleChip("square.stack.3d.up", "MERGE INTO ONE", $focusStack)
                     toggleChip("sparkles", "HDR MERGE", $hdrOn)
                 }
                 toolSection("OUTPUT") {
                     toggleChip("rectangle.inset.filled", "PHOTO FRAME", $frameOn)
+                    toggleChip("location", "GEOTAG PHOTOS", $geotag)
                 }
                 toolSection("EXPORT") {
                     Button { haptic(); showPDF = true } label: { chip("doc.richtext", camera.sessionCount > 0 ? "PHOTOS → PDF (\(camera.sessionCount))" : "PHOTOS → PDF") }.buttonStyle(PressStyle())
                 }
                 toolSection("INTERFACE") {
                     toggleChip("eye.slash", "AUTO-HIDE UI", $autoHide)
+                    toggleChip("info.circle", "SHOT INFO", $infoOverlay)
                     Button { seenGuide = false } label: { chip("questionmark.circle", "SHOW GUIDE") }.buttonStyle(PressStyle())
                     Button { resetAll() } label: { chip("arrow.counterclockwise", "RESET ALL") }.buttonStyle(PressStyle())
                 }
-                Text("Peaking outlines sharp edges; zebra marks blown highlights. Tap the histogram to switch between brightness and RGB (HL / SH badges warn of clipped highlights and shadows). Wait for Steady holds the shutter until the phone stops moving. HDR Merge fuses the 3 bracket shots. Tap the viewfinder to set the exposure point (iOS has no separate spot-metering mode). A volume button also shoots. Auto-hide fades menus after 5 s — tap the bottom-left corner to bring them back.")
+                Text("Peaking outlines sharp edges; zebra marks blown highlights. Waveform plots brightness across the frame; false color paints crushed shadows purple/blue, middle grey green, skin tones pink and near-clipping highlights yellow to red. Focus Bracket shoots 5 frames from near to far focus; Merge Into One aligns them and keeps the sharpest parts of each (turn it off to save the 5 frames separately). Use a tripod and a still subject. Geotag adds your location to saved photos. Tap the histogram to switch between brightness and RGB (HL / SH badges warn of clipped highlights and shadows). Wait for Steady holds the shutter until the phone stops moving. HDR Merge fuses the 3 bracket shots. Tap the viewfinder to set the exposure point (iOS has no separate spot-metering mode). A volume button also shoots. Auto-hide fades menus after 5 s — tap the bottom-left corner to bring them back.")
                     .font(.system(size: 10, weight: .medium)).foregroundStyle(.white.opacity(0.45))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1750,7 +1894,7 @@ struct CameraView: View {
         whenSteady {
             haptic(.rigid)
             flashNow()      // instant visual feedback, before any camera work
-            if bracketOn { camera.bracket() } else if burstOn { camera.burst() } else { camera.capture() }
+            if focusBracketOn { camera.focusBracket() } else if bracketOn { camera.bracket() } else if burstOn { camera.burst() } else { camera.capture() }
         }
     }
     /// Waits (up to 3 s) until the phone has been steady for 0.3 s, then runs the action.

@@ -21,7 +21,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Capture photos and video with manual camera controls.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Used to work out which stars and constellations are above you for the sky map.</string>
+	<string>Used for the sky map, and to tag your photos with where they were taken when Geotag is on.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Record audio with your videos.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

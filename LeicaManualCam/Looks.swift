@@ -86,6 +86,14 @@ enum Look: String, CaseIterable {
     case hp5 = "HP5"
     case cinestill = "CINESTILL 800T"
     case lomo = "LOMO"
+    case travelVivid = "TRAVEL VIVID"
+    case kodachrome = "KODACHROME"
+    case noirCity = "CITY NOIR"
+    case cinematicWarm = "CINEMATIC WARM"
+    case retro80 = "RETRO 80s"
+    case softFilm = "SOFT FILM"
+    case islandTeal = "ISLAND TEAL"
+    case goldenCity = "GOLDEN CITY"
     case indoorTrue = "INDOOR TRUE"
     case indoorCozy = "INDOOR COZY"
     case pixel = "PIXEL"
@@ -159,6 +167,14 @@ enum Look: String, CaseIterable {
         case .hp5: return "Classic black and white"
         case .cinestill: return "Night look with red halation glow around lights"
         case .lomo: return "Heavy vignette and cross-processed colour"
+        case .travelVivid: return "Bright, punchy colour with clean blues — postcard-style trip photos"
+        case .kodachrome: return "Warm reds, rich blues and a nostalgic 60s slide-film punch"
+        case .noirCity: return "Cold, contrasty streets with crushed blacks and a steel cast"
+        case .cinematicWarm: return "Golden highlights, teal shadows and a soft film glow"
+        case .retro80: return "Faded warm magenta tint, soft blacks and a VHS-era mood"
+        case .softFilm: return "Low-contrast, gentle and creamy — everyday film feel"
+        case .islandTeal: return "Turquoise water, warm sand and bright tropical greens"
+        case .goldenCity: return "Warm stone and sunset glow for old towns and monuments"
         case .indoorTrue: return "Removes the orange bulb cast so walls and skin look natural, and lifts dim rooms"
         case .indoorCozy: return "Keeps warm lamp light but cleans the colour and brightens the room"
         case .pixel: return "Blocky 8-bit pixels with a limited colour palette"
@@ -247,6 +263,14 @@ enum Look: String, CaseIterable {
         case .neonGreen: return LookSpec(sat: 0.2, contrast: 1.5, brightness: -0.22, gain: v(0.3, 0.85, 0.4), vignette: 0.6, fx: 4, swatch: c(0.1, 0.9, 0.3))
         case .mono: return LookSpec(sat: 0, contrast: 1.3, brightness: -0.02, swatch: c(0.5, 0.5, 0.5))
         case .lomo: return LookSpec(sat: 1.4, contrast: 1.3, brightness: -0.02, gain: v(1.06, 1, 0.92), bias: v(0, 0.02, 0.04), grain: 0.15, vignette: 1.4, swatch: c(0.55, 0.20, 0.55))
+        case .travelVivid: return LookSpec(sat: 1.25, contrast: 1.12, brightness: 0.02, gain: v(1.02, 1.0, 1.04), vignette: 0.15, swatch: c(0.20, 0.60, 0.85))
+        case .kodachrome: return LookSpec(sat: 1.3, contrast: 1.25, kelvin: 6000, gain: v(1.06, 1.0, 0.95), bias: v(0.01, 0, 0.01), grain: 0.2, vignette: 0.3, swatch: c(0.80, 0.25, 0.20))
+        case .noirCity: return LookSpec(sat: 0.55, contrast: 1.35, brightness: -0.05, kelvin: 7400, gain: v(0.96, 1.0, 1.05), grain: 0.25, vignette: 0.7, swatch: c(0.22, 0.28, 0.35))
+        case .cinematicWarm: return LookSpec(sat: 1.05, contrast: 1.18, brightness: -0.01, kelvin: 6000, gain: v(1.05, 1.0, 0.96), bias: v(0, 0.01, 0.025), vignette: 0.35, halation: 0.3, swatch: c(0.85, 0.55, 0.30))
+        case .retro80: return LookSpec(sat: 1.1, contrast: 0.95, kelvin: 6200, gain: v(1.06, 0.97, 1.05), bias: v(0.04, 0.02, 0.05), grain: 0.35, vignette: 0.5, halation: 0.25, swatch: c(0.80, 0.40, 0.65))
+        case .softFilm: return LookSpec(sat: 0.92, contrast: 0.93, brightness: 0.03, kelvin: 6300, bias: v(0.03, 0.03, 0.03), grain: 0.3, swatch: c(0.78, 0.72, 0.65))
+        case .islandTeal: return LookSpec(sat: 1.35, contrast: 1.1, brightness: 0.03, gain: v(1.0, 1.04, 1.05), bias: v(0, 0.01, 0.02), swatch: c(0.10, 0.75, 0.75))
+        case .goldenCity: return LookSpec(sat: 1.15, contrast: 1.12, kelvin: 5800, gain: v(1.06, 1.01, 0.93), vignette: 0.25, halation: 0.15, swatch: c(0.88, 0.65, 0.30))
         }
     }
 

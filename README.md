@@ -13,6 +13,9 @@ Native SwiftUI camera app for iPhone, built on AVFoundation.
 - A self-timer and 4:3, 3:2, or 16:9 processed-photo crops
 - Optional date/time watermark on processed photos and stitched panoramas
 - An original collection of color looks: Classic 35, True Color, Color Pop, Neutral, B&W, Leica-inspired, Hasselblad-inspired, Fujifilm-inspired, Natural, Vivid, Mono, Noir, Warm, Cool, Film, Golden, Faded, Teal, Portrait, Chrome, Dusk, Soft Portrait, and Street
+- Exposure tools: focus peaking, zebra, histogram, luma waveform and false color
+- Focus bracketing (5 frames, near to far) and optional geotagging of saved photos
+- Remembers your last photo format, flash and video settings
 - Flash control and saving captures to Photos
 
 The available RAW formats, megapixel options, lenses, flash modes, video formats, and frame rates are read from the connected iPhone camera. RAW files are saved without the selected color look or aspect crop so they remain suitable for editing; the selected look and aspect crop are applied to the processed copy. Portrait capture preserves native depth and portrait matte data.
