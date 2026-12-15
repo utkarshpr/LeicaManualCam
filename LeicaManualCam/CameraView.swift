@@ -92,7 +92,7 @@ private final class LevelMonitor: ObservableObject {
     private let motion = CMMotionManager()
     func start() {
         guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
-        motion.deviceMotionUpdateInterval = 1.0 / 20
+        motion.deviceMotionUpdateInterval = 1.0 / 10
         motion.startDeviceMotionUpdates(to: .main) { [weak self] m, _ in
             guard let self, let m else { return }
             let g = m.gravity

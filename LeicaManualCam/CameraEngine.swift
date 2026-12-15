@@ -102,7 +102,8 @@ final class CameraEngine: NSObject, ObservableObject {
     /// 0 portrait, 1 landscape (home button right), 2 landscape (home button left), 3 upside down
     @Published var orientationCode = 0
     private(set) var thermalLevel = 0
-    private var previewMaxWidth: CGFloat { thermalLevel >= 1 ? 600 : 900 }
+    private var previewMaxWidth: CGFloat { thermalLevel >= 1 || lowPower ? 540 : 720 }
+    private var lowPower: Bool { ProcessInfo.processInfo.isLowPowerModeEnabled }
     @Published var suggestedLook: String?
     var suggestionsEnabled = true { didSet { if !suggestionsEnabled { DispatchQueue.main.async { self.suggestedLook = nil } } } }
     private var lastSuggestTime = Date.distantPast
@@ -804,11 +805,13 @@ final class CameraEngine: NSObject, ObservableObject {
         guard let format = compatible.first else { return false }
         do {
             try device.lockForConfiguration()
-            device.activeFormat = format
+            let keepZoom = device.videoZoomFactor      // changing the format resets zoom to 1x, so put it back
+            if device.activeFormat !== format { device.activeFormat = format }
             if let space, format.supportedColorSpaces.contains(space) { device.activeColorSpace = space }
             let frameDuration = CMTime(value: 1, timescale: CMTimeScale(fps))
             device.activeVideoMinFrameDuration = frameDuration
             device.activeVideoMaxFrameDuration = frameDuration
+            device.videoZoomFactor = min(max(keepZoom, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
             device.unlockForConfiguration()
             return true
         } catch { device.unlockForConfiguration() }
@@ -819,12 +822,14 @@ final class CameraEngine: NSObject, ObservableObject {
         guard let device, let format = photoVideoFormat else { return }
         do {
             try device.lockForConfiguration()
-            device.activeFormat = format
+            let keepZoom = device.videoZoomFactor
+            if device.activeFormat !== format { device.activeFormat = format }
             if let space = savedColorSpace, format.supportedColorSpaces.contains(space), device.activeColorSpace != space { device.activeColorSpace = space }
             if format.videoSupportedFrameRateRanges.contains(where: { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }) {
                 device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
                 device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
             }
+            device.videoZoomFactor = min(max(keepZoom, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
             device.unlockForConfiguration()
         } catch { device.unlockForConfiguration() }
         photoVideoFormat = nil
@@ -1241,7 +1246,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
             }
         }
         if let pt = wbPickPoint { wbPickPoint = nil; applyPickedWhiteBalance(buffer, at: pt) }
-        if suggestionsEnabled, thermalLevel == 0, !trailActive, Date().timeIntervalSince(lastSuggestTime) > 1.5 {
+        if suggestionsEnabled, thermalLevel == 0, !lowPower, !trailActive, Date().timeIntervalSince(lastSuggestTime) > 4 {
             lastSuggestTime = Date(); analyzeScene(buffer)
         }
         if magnifierEnabled, !trailActive, frameCounter % 2 == 0 {
@@ -1260,7 +1265,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
         let ctx = LookProcessor.context
 
         let heavyLook = finishing > 0 || look.spec.halation + LookProcessor.extraHalation > 0 || LookProcessor.extraLeak > 0 || LookProcessor.extraDust > 0
-        if needLook, !(heavyLook && frameCounter % 2 == 1) {
+        if needLook, !((heavyLook || lowPower) && frameCounter % 2 == 1) {
             let graded = LookProcessor.apply(look, to: image, strength: lookStrength)
             if let cg = ctx.createCGImage(graded, from: graded.extent) {
                 DispatchQueue.main.async { [weak self] in
