@@ -107,7 +107,7 @@ final class CameraEngine: NSObject, ObservableObject {
     @Published var suggestedLook: String?
     /// What the photo coach sees in the scene (updated every couple of seconds while the coach is on).
     @Published var scene = SceneStats()
-    var coachEnabled = false
+    var coachEnabled = (UserDefaults.standard.object(forKey: "coach") as? Bool) ?? true   // on from the very first frame, not only after the view syncs
     struct PresetAdvice: Equatable { var name: String; var why: String }
     /// Stable recommendation (the same preset must win twice in the last three looks, so it does not flicker).
     @Published var advice: PresetAdvice?
@@ -1264,7 +1264,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
             }
         }
         if let pt = wbPickPoint { wbPickPoint = nil; applyPickedWhiteBalance(buffer, at: pt) }
-        if suggestionsEnabled || coachEnabled, thermalLevel == 0, !lowPower, !trailActive, Date().timeIntervalSince(lastSuggestTime) > (coachEnabled ? 2.5 : 4) {
+        if suggestionsEnabled || coachEnabled, thermalLevel == 0, !trailActive, Date().timeIntervalSince(lastSuggestTime) > (lowPower ? 4 : coachEnabled ? 2.5 : 4) {
             lastSuggestTime = Date(); analyzeScene(buffer)
         }
         if magnifierEnabled, !trailActive, frameCounter % 2 == 0 {

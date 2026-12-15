@@ -833,7 +833,7 @@ struct CameraView: View {
                     }
                     if infoOverlay { HStack { ShotInfoBar(zoom: camera.zoom, iso: camera.iso, shutter: camera.shutter, bias: camera.exposureBias); Spacer() } }
                     if showShake { HStack { ShakeBadge(level: level); Spacer() } }
-                    if suggestOn, let sug = camera.suggestedLook, sug != lookRaw, !isVideo, let suggested = Look(rawValue: sug) {
+                    if suggestOn, let sug = camera.suggestedLook ?? presetAdvice?.preset.look, sug != lookRaw, sug != Look.original.rawValue, !isVideo, let suggested = Look(rawValue: sug) {
                         HStack {
                             Button { haptic(.medium); withAnimation { lookRaw = sug }; camera.suggestedLook = nil; camera.message = "Look applied: \(suggested.rawValue)" } label: {
                                 HStack(spacing: 6) {
