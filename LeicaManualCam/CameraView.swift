@@ -222,9 +222,9 @@ private struct GuideView: View {
     private let pages: [(String, String, String)] = [
         ("hand.tap", "Tap · hold · pinch", "Tap to focus and set exposure. Hold to lock exposure and focus. Pinch to zoom, or use the lens buttons — each one switches to the real camera."),
         ("camera.aperture", "Three mode groups", "PHOTO, VIDEO and EXPOSURE (Night, light trails, long exposure, interval). Pick a group, then a mode in the row below it."),
-        ("slider.horizontal.3", "Five drawers", "MANUAL for ISO, shutter, focus and white balance. LOOKS for 50+ film and camera looks. FORMAT, TOOLS (peaking, zebra, HDR…) and PRESETS."),
-        ("eye.slash", "Menus hide themselves", "Tap the eye button (next to the tabs) to hide the menus, or let them fade after 5 seconds. Tap the bottom-left corner to bring them back. RESET ALL in Presets or Tools puts everything back to normal."),
-        ("sparkles", "You're ready", "Try a rain or night preset, or open LOOKS and tap a look to see it live. You can reopen this guide from TOOLS.")
+        ("slider.horizontal.3", "Three tabs", "Tap MENU. LOOK holds your looks and presets. SHOOT has manual ISO, shutter, focus and white balance, plus multi-shot. SETTINGS has format, assists (peaking, zebra, coach) and more."),
+        ("eye.slash", "Menus hide themselves", "Open the ⋯ menu at the top and choose Hide menus, or let them fade after 5 seconds. Tap the bottom-left corner to bring them back. RESET ALL in Presets or Tools puts everything back to normal."),
+        ("sparkles", "You're ready", "Try a rain or night preset, or open LOOKS and tap a look to see it live. You can reopen this guide from SETTINGS → MORE.")
     ]
     var body: some View {
         ZStack {
@@ -279,6 +279,7 @@ struct CameraView: View {
     @StateObject private var camera = CameraEngine()
     @State private var level = LevelMonitor()
     @State private var dial: Dial = .shutter
+    @State private var toolsPage = 0   // 0 assists, 1 multi-shot, 2 more (output, export, interface)
     @State private var drawer: Drawer? = nil   // starts collapsed: just the shutter, readouts and one handle
     @AppStorage("look") private var lookRaw = Look.original.rawValue
     @AppStorage("lookStrength") private var lookStrength = 1.0
@@ -560,7 +561,8 @@ struct CameraView: View {
             if isFull { HStack { Spacer(); lensBar; Spacer() }.padding(.bottom, 10).hideable(uiHidden) }
             AnyView(modeSelector).hideable(uiHidden)
             AnyView(drawerTabs).padding(.top, 8).hideable(uiHidden)
-            AnyView(drawerContent).padding(.top, 8).hideable(uiHidden)
+            if drawer != nil { subTabs.padding(.top, 6).hideable(uiHidden) }
+            AnyView(drawerContent).padding(.top, 6).hideable(uiHidden)
             AnyView(shutterRow).padding(.top, 6).padding(.bottom, 6)
         }
     }
@@ -1057,26 +1059,68 @@ struct CameraView: View {
             .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white.opacity(0.07)))
         }.buttonStyle(PressStyle())
     }
+    /// The five panels are grouped into three tabs: LOOK (looks, presets), SHOOT (manual, multi-shot), SETTINGS (format, assists, more).
+    private var group: Int {
+        switch drawer {
+        case .looks, .presets: return 0
+        case .manual: return 1
+        case .tools: return toolsPage == 1 ? 1 : 2
+        default: return 2
+        }
+    }
+    private static let groupNames = [("LOOK", "camera.filters"), ("SHOOT", "slider.horizontal.3"), ("SETTINGS", "gearshape")]
+    private func openGroup(_ g: Int) {
+        haptic()
+        if drawer != nil, group == g { withAnimation(.easeOut(duration: 0.2)) { drawer = nil }; return }
+        withAnimation(.easeOut(duration: 0.2)) {
+            switch g {
+            case 0: drawer = activePresetName != nil ? .presets : .looks
+            case 1: drawer = .manual
+            default: drawer = .format
+            }
+        }
+    }
     private var expandedTabs: some View {
         HStack(spacing: 4) {
-            ForEach(Drawer.allCases, id: \.self) { d in
-                Button { haptic(); drawer = drawer == d ? nil : d } label: {
-                    Text(d.rawValue).font(.system(size: 10, weight: .bold)).tracking(0.4)
-                        .lineLimit(1).minimumScaleFactor(0.7)
-                        .foregroundStyle(drawer == d ? Color.black : Theme.muted)
-                        .frame(maxWidth: .infinity).frame(height: 30)
-                        .background { if drawer == d { Capsule().fill(Theme.gold) } }
+            ForEach(0..<3, id: \.self) { g in
+                Button { openGroup(g) } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: Self.groupNames[g].1).font(.system(size: 11, weight: .semibold))
+                        Text(Self.groupNames[g].0).font(.system(size: 10, weight: .bold)).tracking(0.5)
+                    }
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .foregroundStyle(group == g ? Color.black : Theme.muted)
+                    .frame(maxWidth: .infinity).frame(height: 32)
+                    .background { if group == g { Capsule().fill(Theme.gold) } }
                 }.buttonStyle(PressStyle())
             }
-            Button { haptic(.soft); drawer = drawer == nil ? .manual : nil } label: {
-                Image(systemName: drawer == nil ? "chevron.up" : "chevron.down").font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(Theme.muted).frame(width: 30, height: 30)
-            }.buttonStyle(PressStyle())
-            Button { hideMenus() } label: {
-                Image(systemName: "eye.slash").font(.system(size: 12, weight: .bold)).foregroundStyle(accent).frame(width: 30, height: 30)
+            Button { haptic(.soft); withAnimation(.easeOut(duration: 0.2)) { drawer = nil } } label: {
+                Image(systemName: "chevron.down").font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.muted).frame(width: 30, height: 30)
             }.buttonStyle(PressStyle())
         }
         .padding(4).neuTrack().padding(.horizontal, 14)
+    }
+    /// Second row: the pages inside the chosen tab.
+    private var subTabs: some View {
+        let items: [(String, Bool, () -> Void)]
+        switch group {
+        case 0: items = [("LOOKS", drawer == .looks, { drawer = .looks }), ("PRESETS", drawer == .presets, { drawer = .presets })]
+        case 1: items = [("MANUAL", drawer == .manual, { drawer = .manual }), ("MULTI-SHOT", drawer == .tools, { toolsPage = 1; drawer = .tools })]
+        default: items = [("FORMAT", drawer == .format, { drawer = .format }),
+                          ("ASSISTS", drawer == .tools && toolsPage == 0, { toolsPage = 0; drawer = .tools }),
+                          ("MORE", drawer == .tools && toolsPage == 2, { toolsPage = 2; drawer = .tools })]
+        }
+        return HStack(spacing: 6) {
+            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                Button { haptic(.soft); withAnimation(.easeOut(duration: 0.18)) { item.2() } } label: {
+                    Text(item.0).font(.system(size: 9, weight: .bold)).tracking(0.5)
+                        .foregroundStyle(item.1 ? Color.white : Theme.muted)
+                        .padding(.horizontal, 12).frame(height: 24)
+                        .background(Capsule().fill(item.1 ? Color.white.opacity(0.16) : Color.white.opacity(0.05)))
+                }.buttonStyle(PressStyle())
+            }
+            Spacer()
+        }.padding(.horizontal, 18)
     }
     @ViewBuilder private var drawerContent: some View {
         switch drawer {
@@ -1666,16 +1710,18 @@ struct CameraView: View {
     }
 
     // MARK: Tools
-    private func toolSection<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.system(size: 9, weight: .bold)).tracking(0.9).foregroundStyle(Theme.muted)
-            Flow(spacing: 8) { content() }
+    @ViewBuilder private func toolSection<Content: View>(_ title: String, page: Int, @ViewBuilder _ content: () -> Content) -> some View {
+        if toolsPage == page {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title).font(.system(size: 9, weight: .bold)).tracking(0.9).foregroundStyle(Theme.muted)
+                Flow(spacing: 8) { content() }
+            }
         }
     }
     private var toolsPanel: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 12) {
-                toolSection("FOCUS & EXPOSURE ASSIST") {
+                toolSection("FOCUS & EXPOSURE ASSIST", page: 0) {
                     toggleChip("scope", "PEAKING", $peaking)
                     toggleChip("circle.lefthalf.striped.horizontal", "ZEBRA", $zebra)
                     toggleChip("chart.bar.fill", "HISTOGRAM", $showHistogram)
@@ -1685,37 +1731,37 @@ struct CameraView: View {
                     toggleChip("sparkles", "LOOK SUGGESTIONS", $suggestOn)
                     toggleChip("lightbulb", "PHOTO COACH", $coachOn)
                 }
-                toolSection("SKY MAP") {
+                toolSection("SKY MAP", page: 0) {
                     toggleChip("sparkles", "CONSTELLATIONS", $skyMap)
                     toggleChip("hand.draw", "ALIGN MAP", Binding(get: { aligningSky }, set: { on in aligningSky = on; if on { skyMap = true } }))
                     toggleChip("textformat", "LABELS IN PHOTO", $skyBurn)
                 }
-                toolSection("LOCKS") {
+                toolSection("LOCKS", page: 0) {
                     toggleChip("lock", "AE LOCK", Binding(get: { camera.aeLocked }, set: { camera.setAELock($0) }))
                     toggleChip("scope", "AF LOCK", Binding(get: { camera.afLocked }, set: { camera.setAFLock($0) }))
                 }
-                toolSection("MULTI-SHOT") {
+                toolSection("MULTI-SHOT", page: 1) {
                     toggleChip("square.stack.3d.down.right", "BURST ×5", $burstOn)
                     toggleChip("plusminus", "BRACKET ±2EV", $bracketOn)
                     toggleChip("scope", "FOCUS BRACKET ×5", $focusBracketOn)
                     toggleChip("square.stack.3d.up", "MERGE INTO ONE", $focusStack)
                     toggleChip("sparkles", "HDR MERGE", $hdrOn)
                 }
-                toolSection("OUTPUT") {
+                toolSection("OUTPUT", page: 2) {
                     toggleChip("rectangle.inset.filled", "PHOTO FRAME", $frameOn)
                     toggleChip("location", "GEOTAG PHOTOS", $geotag)
                 }
-                toolSection("EXPORT") {
+                toolSection("EXPORT", page: 2) {
                     Button { haptic(); showPDF = true } label: { chip("doc.richtext", camera.sessionCount > 0 ? "PHOTOS → PDF (\(camera.sessionCount))" : "PHOTOS → PDF") }.buttonStyle(PressStyle())
                 }
-                toolSection("INTERFACE") {
+                toolSection("INTERFACE", page: 2) {
                     toggleChip("eye.slash", "AUTO-HIDE UI", $autoHide)
                     toggleChip("info.circle", "SHOT INFO", $infoOverlay)
                     Button { seenGuide = false } label: { chip("questionmark.circle", "SHOW GUIDE") }.buttonStyle(PressStyle())
                     Button { resetAll() } label: { chip("arrow.counterclockwise", "RESET ALL") }.buttonStyle(PressStyle())
                 }
-                Text("Peaking outlines sharp edges; zebra marks blown highlights. Waveform plots brightness across the frame; false color paints crushed shadows purple/blue, middle grey green, skin tones pink and near-clipping highlights yellow to red. Focus Bracket shoots 5 frames from near to far focus; Merge Into One aligns them and keeps the sharpest parts of each (turn it off to save the 5 frames separately). Use a tripod and a still subject. Geotag adds your location to saved photos. Tap the histogram to switch between brightness and RGB (HL / SH badges warn of clipped highlights and shadows). Wait for Steady holds the shutter until the phone stops moving. HDR Merge fuses the 3 bracket shots. Tap the viewfinder to set the exposure point (iOS has no separate spot-metering mode). A volume button also shoots. Auto-hide fades menus after 5 s — tap the bottom-left corner to bring them back.")
-                    .font(.system(size: 10, weight: .medium)).foregroundStyle(.white.opacity(0.45))
+                if toolsPage == 0 { Text("Peaking outlines sharp edges; zebra marks blown highlights. Waveform plots brightness across the frame; false color paints crushed shadows purple/blue, middle grey green, skin tones pink and near-clipping highlights yellow to red. Focus Bracket shoots 5 frames from near to far focus; Merge Into One aligns them and keeps the sharpest parts of each (turn it off to save the 5 frames separately). Use a tripod and a still subject. Geotag adds your location to saved photos. Tap the histogram to switch between brightness and RGB (HL / SH badges warn of clipped highlights and shadows). Wait for Steady holds the shutter until the phone stops moving. HDR Merge fuses the 3 bracket shots. Tap the viewfinder to set the exposure point (iOS has no separate spot-metering mode). A volume button also shoots. Auto-hide fades menus after 5 s — tap the bottom-left corner to bring them back.")
+                    .font(.system(size: 10, weight: .medium)).foregroundStyle(.white.opacity(0.45)) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
