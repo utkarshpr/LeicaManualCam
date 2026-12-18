@@ -105,6 +105,13 @@ final class CameraEngine: NSObject, ObservableObject {
     private var previewMaxWidth: CGFloat { thermalLevel >= 1 || lowPower ? 540 : 720 }
     private var lowPower: Bool { ProcessInfo.processInfo.isLowPowerModeEnabled }
     @Published var suggestedLook: String?
+    /// Text of the QR code / barcode currently in view (cleared a few seconds after it leaves).
+    @Published var scannedCode: String?
+    var scanEnabled = (UserDefaults.standard.object(forKey: "qrScan") as? Bool) ?? true {
+        didSet { if !scanEnabled { DispatchQueue.main.async { self.scannedCode = nil } } }
+    }
+    private var lastScanTime = Date.distantPast
+    private var lastCodeSeen = Date.distantPast
     /// What the photo coach sees in the scene (updated every couple of seconds while the coach is on).
     @Published var scene = SceneStats()
     var coachEnabled = (UserDefaults.standard.object(forKey: "coach") as? Bool) ?? true   // on from the very first frame, not only after the view syncs
@@ -1242,7 +1249,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
         let needLook = !compareRaw && !videoMode && thermalLevel < 2 && (look != .original || LookProcessor.hasExtras)
         let needOverlay = peakingEnabled || zebraEnabled || falseColorEnabled
         let needScopes = histogramEnabled || waveformEnabled
-        guard isForeground, Date() >= pauseFramesUntil, !isRecording, needLook || needOverlay || needScopes || trailActive || thumbCompletion != nil || magnifierEnabled || wbPickPoint != nil || suggestionsEnabled || coachEnabled || snapshotRequested || clearOverlayAfterSwap || panoSweeping,
+        guard isForeground, Date() >= pauseFramesUntil, !isRecording, needLook || needOverlay || needScopes || trailActive || thumbCompletion != nil || magnifierEnabled || wbPickPoint != nil || suggestionsEnabled || coachEnabled || scanEnabled || snapshotRequested || clearOverlayAfterSwap || panoSweeping,
               let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         frameCounter &+= 1
         if panoSweeping { handlePanoFrame(buffer); return }
@@ -1274,6 +1281,7 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
             }
         }
         if let pt = wbPickPoint { wbPickPoint = nil; applyPickedWhiteBalance(buffer, at: pt) }
+        if scanEnabled, !trailActive, Date().timeIntervalSince(lastScanTime) > 0.6 { lastScanTime = Date(); scanCodes(buffer) }
         if suggestionsEnabled || coachEnabled, thermalLevel == 0, !trailActive, Date().timeIntervalSince(lastSuggestTime) > (lowPower ? 4 : coachEnabled ? 2.5 : 4) {
             lastSuggestTime = Date(); analyzeScene(buffer)
         }
@@ -1668,6 +1676,20 @@ extension CameraEngine: AVCaptureVideoDataOutputSampleBufferDelegate {
                 if self?.scene != stats { self?.scene = stats }
                 self?.updateAdvice(CameraEngine.recommendPreset(stats))
             }
+        }
+    }
+
+    /// Looks for a QR code or barcode in the frame. Nothing is opened automatically: the screen offers the choice.
+    private func scanCodes(_ buffer: CVPixelBuffer) {
+        let request = VNDetectBarcodesRequest()
+        try? VNImageRequestHandler(cvPixelBuffer: buffer, options: [:]).perform([request])
+        let found = request.results?.compactMap { $0.payloadStringValue }.first { !$0.isEmpty }
+        if found != nil { lastCodeSeen = Date() }
+        let expired = found == nil && Date().timeIntervalSince(lastCodeSeen) > 3
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.scanEnabled else { return }
+            if let found { if self.scannedCode != found { self.scannedCode = found } }
+            else if expired, self.scannedCode != nil { self.scannedCode = nil }
         }
     }
 

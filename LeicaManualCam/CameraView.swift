@@ -5,6 +5,9 @@ import AVKit
 import PhotosUI
 import UniformTypeIdentifiers
 import AudioToolbox
+import VisionKit
+import CoreText
+import Vision
 
 private enum Dial: String, CaseIterable { case exp = "EV", iso = "ISO", shutter = "SHUTTER", focus = "FOCUS", wb = "WB", tint = "TINT" }
 private enum Drawer: String, CaseIterable { case manual = "MANUAL", looks = "LOOKS", format = "FORMAT", tools = "TOOLS", presets = "PRESETS" }
@@ -293,6 +296,9 @@ struct CameraView: View {
     @AppStorage("infoOverlay") private var infoOverlay = false
     @AppStorage("coach") private var coachOn = true
     @AppStorage("shutterSound") private var shutterSound = true
+    @AppStorage("qrScan") private var qrScan = true
+    @State private var dismissedCode: String?
+    @Environment(\.openURL) private var openURL
     @State private var dismissedTips: Set<String> = []
     @AppStorage("focusBracket") private var focusBracketOn = false
     @AppStorage("focusStack") private var focusStack = true
@@ -406,6 +412,33 @@ struct CameraView: View {
     private var presetAdvice: (preset: CamPreset, why: String)? {
         guard let a = camera.advice, let p = starters.first(where: { $0.preset.name == a.name })?.preset else { return nil }
         return (p, a.why)
+    }
+    /// What was scanned, with the full address visible before anything is opened.
+    private func codeCard(_ code: String) -> some View {
+        let url = URL(string: code.trimmingCharacters(in: .whitespacesAndNewlines))
+        let link = ["http", "https"].contains(url?.scheme?.lowercased() ?? "") ? url : nil
+        func pill(_ title: String, _ gold: Bool) -> some View {
+            Text(title).font(.system(size: 10, weight: .heavy)).foregroundStyle(gold ? Color.black : .white)
+                .padding(.horizontal, 14).frame(height: 28).background(Capsule().fill(gold ? AnyShapeStyle(Theme.gold) : AnyShapeStyle(Color.white.opacity(0.14))))
+        }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "qrcode").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.gold)
+                Text(link?.host.map { "LINK · " + $0 } ?? "CODE SCANNED").font(.system(size: 10, weight: .heavy)).tracking(0.4).foregroundStyle(.white).lineLimit(1)
+                Spacer(minLength: 4)
+                Button { haptic(.soft); dismissedCode = code } label: {
+                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.white.opacity(0.6)).frame(width: 26, height: 22)
+                }.buttonStyle(PressStyle())
+            }
+            Text(code).font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.75)).lineLimit(3).truncationMode(.middle)
+            HStack(spacing: 8) {
+                if let link { Button { haptic(.medium); openURL(link) } label: { pill("OPEN", true) }.buttonStyle(PressStyle()) }
+                Button { haptic(); UIPasteboard.general.string = code; camera.message = "Copied" } label: { pill("COPY", link == nil) }.buttonStyle(PressStyle())
+            }
+        }
+        .padding(10)
+        .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.gold.opacity(0.45), lineWidth: 0.8))
     }
     private func presetCard(_ advice: (preset: CamPreset, why: String)) -> some View {
         HStack(spacing: 8) {
@@ -618,6 +651,9 @@ struct CameraView: View {
             .onChange(of: extraGrain) { _ in syncExtras() }
             .onChange(of: suggestOn) { new in camera.suggestionsEnabled = new }
             .onChange(of: coachOn) { new in camera.coachEnabled = new; dismissedTips = [] }
+            .onChange(of: qrScan) { new in camera.scanEnabled = new && mode == "PHOTO" }
+            .onChange(of: mode) { new in camera.scanEnabled = qrScan && new == "PHOTO" }
+            .onChange(of: camera.scannedCode) { new in if new != nil, new != dismissedCode { haptic(.medium) } }
             .onChange(of: camera.message) { new in
                 guard new != nil else { return }
                 Task { try? await Task.sleep(nanoseconds: 3_500_000_000); camera.message = nil }
@@ -763,6 +799,7 @@ struct CameraView: View {
                 Button("Guide: " + Self.gridNames[gridStyle] + " — next", systemImage: "grid") {
                     haptic(); gridStyle = (gridStyle + 1) % 5; camera.message = "Guide: " + Self.gridNames[gridStyle]
                 }
+                Button("Images → PDF", systemImage: "doc.richtext") { showPDF = true }
                 Button("Hide menus", systemImage: "eye.slash") { hideMenus() }
             } label: { roundIcon("ellipsis", tint: .white) }
         }
@@ -849,6 +886,7 @@ struct CameraView: View {
                             Spacer()
                         }.transition(.opacity)
                     }
+                    if mode == "PHOTO", let code = camera.scannedCode, code != dismissedCode { codeCard(code).transition(.opacity) }
                     if coachOn, !isVideo, !dismissedTips.contains("preset"), let adv = presetAdvice, adv.preset.name != activePresetName { presetCard(adv).transition(.opacity) }
                     if coachOn, !isVideo, let tip = coachTip { coachCard(tip).transition(.opacity.combined(with: .move(edge: .top))) }
                     if showHistogram { HStack { HistogramPanel(model: camera.hist, rgb: $histRGB); Spacer() } }
@@ -1760,6 +1798,7 @@ struct CameraView: View {
                     toggleChip("eye.slash", "AUTO-HIDE UI", $autoHide)
                     toggleChip("info.circle", "SHOT INFO", $infoOverlay)
                     toggleChip("speaker.wave.2", "SHUTTER SOUND", $shutterSound)
+                    toggleChip("qrcode.viewfinder", "SCAN CODES", $qrScan)
                     Button { seenGuide = false } label: { chip("questionmark.circle", "SHOW GUIDE") }.buttonStyle(PressStyle())
                     Button { resetAll() } label: { chip("arrow.counterclockwise", "RESET ALL") }.buttonStyle(PressStyle())
                 }
@@ -2474,8 +2513,106 @@ private struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
+/// Apple's document scanner: finds the page edges, straightens the sheet and can capture several pages.
+private struct DocumentScanner: UIViewControllerRepresentable {
+    var onScan: ([UIImage]) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(onScan: onScan) }
+    func makeUIViewController(context: Context) -> VNDocumentCameraViewController {
+        let vc = VNDocumentCameraViewController()
+        vc.delegate = context.coordinator
+        return vc
+    }
+    func updateUIViewController(_ vc: VNDocumentCameraViewController, context: Context) {}
+    final class Coordinator: NSObject, VNDocumentCameraViewControllerDelegate {
+        let onScan: ([UIImage]) -> Void
+        init(onScan: @escaping ([UIImage]) -> Void) { self.onScan = onScan }
+        func documentCameraViewController(_ c: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) {
+            onScan((0..<scan.pageCount).map { PDFBuilder.scaled(scan.imageOfPage(at: $0), 2400) })
+            c.dismiss(animated: true)
+        }
+        func documentCameraViewControllerDidCancel(_ c: VNDocumentCameraViewController) { c.dismiss(animated: true) }
+        func documentCameraViewController(_ c: VNDocumentCameraViewController, didFailWithError error: Error) { c.dismiss(animated: true) }
+    }
+}
+
+/// The system camera, for adding an ordinary photo to the PDF.
+private struct PhotoTaker: UIViewControllerRepresentable {
+    var onTake: (UIImage) -> Void
+    @Environment(\.dismiss) private var dismiss
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let vc = UIImagePickerController()
+        vc.sourceType = .camera
+        vc.delegate = context.coordinator
+        return vc
+    }
+    func updateUIViewController(_ vc: UIImagePickerController, context: Context) {}
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let parent: PhotoTaker
+        init(_ parent: PhotoTaker) { self.parent = parent }
+        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            if let image = info[.originalImage] as? UIImage { parent.onTake(PDFBuilder.scaled(image, 2400)) }
+            parent.dismiss()
+        }
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { parent.dismiss() }
+    }
+}
+
+extension CGImagePropertyOrientation {
+    init(upright o: UIImage.Orientation) {
+        switch o {
+        case .up: self = .up; case .down: self = .down; case .left: self = .left; case .right: self = .right
+        case .upMirrored: self = .upMirrored; case .downMirrored: self = .downMirrored; case .leftMirrored: self = .leftMirrored; case .rightMirrored: self = .rightMirrored
+        @unknown default: self = .up
+        }
+    }
+}
+
+/// Draw with a finger; returns the strokes as a transparent image cropped to what was drawn.
+private struct SignaturePad: View {
+    var onDone: (UIImage) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var strokes: [[CGPoint]] = []
+    @State private var current: [CGPoint] = []
+    private func image() -> UIImage? {
+        let points = strokes.flatMap { $0 }
+        guard let first = points.first else { return nil }
+        let bounds = points.reduce(CGRect(origin: first, size: .zero)) { $0.union(CGRect(origin: $1, size: .zero)) }.insetBy(dx: -8, dy: -8)
+        let format = UIGraphicsImageRendererFormat(); format.opaque = false; format.scale = 3
+        return UIGraphicsImageRenderer(size: bounds.size, format: format).image { ctx in
+            let cg = ctx.cgContext
+            cg.translateBy(x: -bounds.minX, y: -bounds.minY)
+            cg.setStrokeColor(UIColor(red: 0.05, green: 0.1, blue: 0.4, alpha: 1).cgColor)
+            cg.setLineWidth(2.5); cg.setLineCap(.round); cg.setLineJoin(.round)
+            for s in strokes where !s.isEmpty { cg.addLines(between: s.count > 1 ? s : [s[0], s[0]]); cg.strokePath() }
+        }
+    }
+    var body: some View {
+        VStack(spacing: 16) {
+            Text("Sign inside the box").font(.system(size: 17, weight: .bold)).foregroundStyle(.white)
+            Canvas { ctx, _ in
+                for s in strokes + [current] where !s.isEmpty {
+                    var path = Path(); path.addLines(s.count > 1 ? s : [s[0], s[0]])
+                    ctx.stroke(path, with: .color(.black), style: StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                }
+            }
+            .frame(height: 220).background(Color.white, in: RoundedRectangle(cornerRadius: 14))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .gesture(DragGesture(minimumDistance: 0).onChanged { current.append($0.location) }.onEnded { _ in strokes.append(current); current = [] })
+            HStack(spacing: 24) {
+                Button("Cancel") { dismiss() }
+                Button("Clear") { strokes = []; current = [] }
+                Button("Use signature") { if let img = image() { onDone(img) }; dismiss() }.disabled(strokes.isEmpty).fontWeight(.bold)
+            }.tint(accent)
+        }
+        .padding(20).frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.backdrop.ignoresSafeArea())
+        .presentationDetents([.height(400)])
+        .interactiveDismissDisabled()     // a downward stroke must not close the sheet
+    }
+}
+
 private enum PDFBuilder {
-    private static func scaled(_ img: UIImage, _ maxSide: CGFloat) -> UIImage {
+    static func scaled(_ img: UIImage, _ maxSide: CGFloat) -> UIImage {
         let m = max(img.size.width, img.size.height)
         guard m > maxSide else { return img }
         let k = maxSide / m, size = CGSize(width: img.size.width * k, height: img.size.height * k)
@@ -2487,6 +2624,27 @@ private enum PDFBuilder {
         let w = size.width * k, h = size.height * k
         return CGRect(x: rect.midX - w / 2, y: rect.midY - h / 2, width: w, height: h)
     }
+    static func rotated(_ img: UIImage) -> UIImage {
+        let size = CGSize(width: img.size.height, height: img.size.width)
+        let f = UIGraphicsImageRendererFormat(); f.scale = img.scale
+        return UIGraphicsImageRenderer(size: size, format: f).image { ctx in
+            ctx.cgContext.translateBy(x: size.width / 2, y: size.height / 2)
+            ctx.cgContext.rotate(by: .pi / 2)
+            img.draw(in: CGRect(x: -img.size.width / 2, y: -img.size.height / 2, width: img.size.width, height: img.size.height))
+        }
+    }
+    /// style: 0 original colour, 1 grayscale, 2 clean document (high-contrast black on white).
+    static func styled(_ img: UIImage, _ style: Int) -> UIImage {
+        let f = UIGraphicsImageRendererFormat(); f.scale = img.scale
+        let upright = UIGraphicsImageRenderer(size: img.size, format: f).image { _ in img.draw(at: .zero) }   // bakes in the orientation
+        guard style != 0, let cg = upright.cgImage else { return img }
+        var ci = CIImage(cgImage: cg)
+        ci = ci.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0.0,
+                                                              kCIInputContrastKey: style == 2 ? 1.6 : 1.0,
+                                                              kCIInputBrightnessKey: style == 2 ? 0.12 : 0.0])
+        guard let out = CIContext().createCGImage(ci, from: ci.extent) else { return img }
+        return UIImage(cgImage: out)
+    }
     /// pageMode: 0 A4, 1 square, 2 fit-to-image (one photo per page). perPage: 1, 2 or 4.
     /// (columns, rows) for a page holding `n` photos.
     private static func grid(_ n: Int, landscape: Bool) -> (Int, Int) {
@@ -2495,7 +2653,39 @@ private enum PDFBuilder {
                    case 9: portrait = (3, 3); case 12: portrait = (3, 4); default: portrait = (4, 4) }
         return landscape ? (portrait.1, portrait.0) : portrait
     }
-    static func build(images: [UIImage], perPage: Int, pageMode: Int, highQuality: Bool, title: String, landscape: Bool = false) -> URL? {
+    /// Lines of text in an image with their position (normalised, origin bottom-left, as Vision reports it).
+    static func recognize(_ img: UIImage) -> [(text: String, box: CGRect)] {
+        guard let cg = img.cgImage else { return [] }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        try? VNImageRequestHandler(cgImage: cg, orientation: CGImagePropertyOrientation(upright: img.imageOrientation), options: [:]).perform([request])
+        return (request.results ?? []).compactMap { o in o.topCandidates(1).first.map { ($0.string, o.boundingBox) } }
+    }
+    /// Draws the recognised text invisibly over the picture, so the PDF can be searched and its text copied.
+    private static func drawTextLayer(_ lines: [(text: String, box: CGRect)], in rect: CGRect, _ cg: CGContext) {
+        cg.saveGState()
+        cg.setTextDrawingMode(.invisible)
+        for line in lines {
+            let height = max(line.box.height * rect.height, 4), width = line.box.width * rect.width
+            let font = CTFontCreateWithName("Helvetica" as CFString, height * 0.8, nil)
+            let ct = CTLineCreateWithAttributedString(NSAttributedString(string: line.text, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font]))
+            let natural = CGFloat(CTLineGetTypographicBounds(ct, nil, nil, nil))
+            guard natural > 0 else { continue }
+            // PDF pages here are drawn top-down, so flip the glyphs and stretch them to the width seen in the picture.
+            cg.textMatrix = CGAffineTransform(scaleX: width / natural, y: -1)
+            cg.textPosition = CGPoint(x: rect.minX + line.box.minX * rect.width, y: rect.minY + (1 - line.box.minY) * rect.height - height * 0.2)
+            CTLineDraw(ct, cg)
+        }
+        cg.restoreGState()
+    }
+    private static func drawSignature(_ sig: UIImage, pageSize: CGSize) {
+        let w = min(pageSize.width * 0.3, 180)
+        let h = w * sig.size.height / max(sig.size.width, 1)
+        sig.draw(in: CGRect(x: pageSize.width - w - 30, y: pageSize.height - h - 30, width: w, height: h))
+    }
+    static func build(images: [UIImage], perPage: Int, pageMode: Int, highQuality: Bool, title: String, landscape: Bool = false,
+                      password: String = "", searchable: Bool = false, signature: UIImage? = nil, signEveryPage: Bool = false) -> URL? {
         guard !images.isEmpty else { return nil }
         let prepared: [UIImage] = images.compactMap { img in
             scaled(img, highQuality ? 2400 : 1400).jpegData(compressionQuality: highQuality ? 0.85 : 0.6).flatMap(UIImage.init(data:))
@@ -2504,7 +2694,12 @@ private enum PDFBuilder {
         let pageSize = pageMode == 1 ? CGSize(width: 612, height: 612) : landscape ? CGSize(width: 841.89, height: 595.28) : CGSize(width: 595.28, height: 841.89)
         let margin: CGFloat = perPage >= 9 ? 20 : 28, gap: CGFloat = perPage >= 9 ? 8 : 14
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("Photos-\(Int(Date().timeIntervalSince1970)).pdf")
-        let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: pageSize))
+        let format = UIGraphicsPDFRendererFormat()
+        if !password.isEmpty {
+            format.documentInfo = [kCGPDFContextUserPassword as String: password, kCGPDFContextOwnerPassword as String: password]
+        }
+        let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: pageSize), format: format)
+        let texts = searchable ? prepared.map { recognize($0) } : []
         do {
             try renderer.writePDF(to: url) { ctx in
                 var index = 0, first = true
@@ -2515,7 +2710,9 @@ private enum PDFBuilder {
                         let size = CGSize(width: img.size.width * k, height: img.size.height * k)
                         ctx.beginPage(withBounds: CGRect(origin: .zero, size: size), pageInfo: [:])
                         img.draw(in: CGRect(origin: .zero, size: size))
+                        if searchable { drawTextLayer(texts[index], in: CGRect(origin: .zero, size: size), ctx.cgContext) }
                         index += 1
+                        if let signature, signEveryPage || index == prepared.count { drawSignature(signature, pageSize: size) }
                         continue
                     }
                     ctx.beginPage()
@@ -2534,9 +2731,12 @@ private enum PDFBuilder {
                         let r = slot / cols, c = slot % cols
                         let slotRect = CGRect(x: area.minX + CGFloat(c) * (slotW + gap), y: area.minY + CGFloat(r) * (slotH + gap), width: slotW, height: slotH)
                         let img = prepared[index]
-                        img.draw(in: aspectFit(img.size, in: slotRect))
+                        let placed = aspectFit(img.size, in: slotRect)
+                        img.draw(in: placed)
+                        if searchable { drawTextLayer(texts[index], in: placed, ctx.cgContext) }
                         index += 1
                     }
+                    if let signature, signEveryPage || index >= prepared.count { drawSignature(signature, pageSize: pageSize) }
                 }
             }
         } catch { return nil }
@@ -2554,6 +2754,17 @@ private struct PDFExportView: View {
     @State private var highQuality = true
     @State private var title = ""
     @State private var showPicker = false
+    @State private var showScanner = false
+    @State private var showTaker = false
+    @State private var style = 0
+    @State private var selected: Int?
+    @State private var searchable = false
+    @State private var password = ""
+    @State private var signature: UIImage?
+    @State private var signEveryPage = false
+    @State private var showSignPad = false
+    @State private var reading = false
+    @State private var note: String?
     @State private var building = false
     @State private var shareURL: URL?
     @State private var showShare = false
@@ -2571,47 +2782,78 @@ private struct PDFExportView: View {
             content()
         }
     }
+    private func sourceButton(_ icon: String, _ text: String, _ action: @escaping () -> Void) -> some View {
+        Button { haptic(); action() } label: {
+            Label(text, systemImage: icon).font(.system(size: 11, weight: .bold)).foregroundStyle(.white.opacity(0.9))
+                .padding(.horizontal, 14).frame(height: 36).neuPill()
+        }.buttonStyle(PressStyle())
+    }
     var body: some View {
         ZStack {
             Theme.backdrop.ignoresSafeArea()
             VStack(spacing: 0) {
                 HStack {
-                    Text("Photos → PDF").font(.system(size: 20, weight: .bold)).foregroundStyle(.white)
+                    Text("Images → PDF").font(.system(size: 20, weight: .bold)).foregroundStyle(.white)
                     Spacer()
                     Button { dismiss() } label: { Image(systemName: "xmark").font(.system(size: 14, weight: .bold)).foregroundStyle(.white).frame(width: 36, height: 36).neuRaisedCircle() }
                         .buttonStyle(PressStyle())
                 }.padding(.horizontal, 18).padding(.top, 18).padding(.bottom, 10)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        section("PHOTOS") {
-                            HStack(spacing: 8) {
-                                Button { haptic(); images = sessionURLs.compactMap { downsampleImage($0, maxPixel: 2400) } } label: {
-                                    Text("THIS SESSION (\(sessionURLs.count))").font(.system(size: 11, weight: .bold)).foregroundStyle(.white.opacity(0.9))
-                                        .padding(.horizontal, 14).frame(height: 36).neuPill()
-                                }.buttonStyle(PressStyle()).disabled(sessionURLs.isEmpty).opacity(sessionURLs.isEmpty ? 0.4 : 1)
-                                Button { haptic(); showPicker = true } label: {
-                                    Text("PICK FROM PHOTOS").font(.system(size: 11, weight: .bold)).foregroundStyle(.white.opacity(0.9))
-                                        .padding(.horizontal, 14).frame(height: 36).neuPill()
-                                }.buttonStyle(PressStyle())
+                        section("ADD PAGES") {
+                            Flow(spacing: 8) {
+                                if VNDocumentCameraViewController.isSupported {
+                                    sourceButton("doc.viewfinder", "SCAN DOCUMENT") { showScanner = true }
+                                }
+                                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                                    sourceButton("camera", "TAKE PHOTO") { showTaker = true }
+                                }
+                                sourceButton("photo.on.rectangle", "FROM PHOTOS") { showPicker = true }
+                                if !sessionURLs.isEmpty {
+                                    sourceButton("clock.arrow.circlepath", "THIS SESSION (\(sessionURLs.count))") {
+                                        images += sessionURLs.compactMap { downsampleImage($0, maxPixel: 2400) }
+                                    }
+                                }
                             }
                             if images.isEmpty {
-                                Text("Use the photos you just shot, or pick any from your library — you can choose several, in the order you tap them.")
+                                Text("Scan paper with automatic edge detection, take a photo, or pick several from your library. Pages keep the order you add them.")
                                     .font(.system(size: 11)).foregroundStyle(Theme.muted)
                             } else {
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 8) {
                                         ForEach(Array(images.enumerated()), id: \.offset) { i, img in
-                                            Image(uiImage: img).resizable().scaledToFill().frame(width: 64, height: 64)
-                                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                                .overlay(alignment: .topTrailing) {
-                                                    Button { images.remove(at: i) } label: {
-                                                        Image(systemName: "xmark.circle.fill").font(.system(size: 18)).foregroundStyle(.white, .black.opacity(0.7))
-                                                    }.offset(x: 5, y: -5)
-                                                }
+                                            Button { haptic(.soft); selected = selected == i ? nil : i } label: {
+                                                Image(uiImage: img).resizable().scaledToFill().frame(width: 64, height: 64)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(selected == i ? accent : .clear, lineWidth: 2))
+                                                    .overlay(alignment: .bottomLeading) {
+                                                        Text("\(i + 1)").font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
+                                                            .padding(4).background(.black.opacity(0.65), in: Circle()).padding(3)
+                                                    }
+                                            }.buttonStyle(PressStyle())
                                         }
-                                    }.padding(.top, 6).padding(.trailing, 6)
+                                    }.padding(3)
                                 }
-                                Text("\(images.count) photo\(images.count == 1 ? "" : "s") · tap ✕ to remove one").font(.system(size: 11)).foregroundStyle(Theme.muted)
+                                if let i = selected, images.indices.contains(i) {
+                                    Flow(spacing: 8) {
+                                        sourceButton("rotate.right", "ROTATE") { images[i] = PDFBuilder.rotated(images[i]) }
+                                        sourceButton("arrow.left", "MOVE LEFT") { if i > 0 { images.swapAt(i, i - 1); selected = i - 1 } }
+                                        sourceButton("arrow.right", "MOVE RIGHT") { if i < images.count - 1 { images.swapAt(i, i + 1); selected = i + 1 } }
+                                        sourceButton("trash", "DELETE") { images.remove(at: i); selected = nil }
+                                    }
+                                }
+                                HStack {
+                                    Text("\(images.count) page image\(images.count == 1 ? "" : "s") · tap one to edit").font(.system(size: 11)).foregroundStyle(Theme.muted)
+                                    Spacer()
+                                    Button("Clear all") { images = []; selected = nil }.font(.system(size: 11, weight: .bold)).foregroundStyle(accent)
+                                }
+                            }
+                        }
+                        section("COLOUR") {
+                            HStack(spacing: 8) {
+                                chip("ORIGINAL", on: style == 0) { style = 0 }
+                                chip("GRAYSCALE", on: style == 1) { style = 1 }
+                                chip("CLEAN DOCUMENT", on: style == 2) { style = 2 }
                             }
                         }
                         section("PHOTOS PER PAGE") {
@@ -2639,6 +2881,46 @@ private struct PDFExportView: View {
                                 chip("HIGH QUALITY", on: highQuality) { highQuality = true }
                             }
                         }
+                        section("TEXT (OCR)") {
+                            HStack(spacing: 8) {
+                                chip(searchable ? "SEARCHABLE PDF ✓" : "SEARCHABLE PDF", on: searchable) { searchable.toggle() }
+                                sourceButton("doc.on.clipboard", reading ? "READING…" : "COPY TEXT") {
+                                    guard !images.isEmpty, !reading else { return }
+                                    reading = true; note = nil
+                                    let snapshot = images
+                                    DispatchQueue.global(qos: .userInitiated).async {
+                                        let text = snapshot.map { PDFBuilder.recognize($0).map(\.text).joined(separator: "\n") }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+                                        DispatchQueue.main.async {
+                                            reading = false
+                                            if text.isEmpty { note = "No text found" } else { UIPasteboard.general.string = text; note = "Copied \(text.count) characters" }
+                                        }
+                                    }
+                                }
+                            }
+                            Text(note ?? "Searchable lets you find and select the words in the finished PDF. Recognition runs on your phone.").font(.system(size: 10)).foregroundStyle(Theme.muted)
+                        }
+                        section("SIGNATURE (OPTIONAL)") {
+                            HStack(spacing: 8) {
+                                sourceButton("signature", signature == nil ? "DRAW SIGNATURE" : "REDRAW") { showSignPad = true }
+                                if signature != nil { sourceButton("trash", "REMOVE") { signature = nil } }
+                            }
+                            if let signature {
+                                Image(uiImage: signature).resizable().scaledToFit().frame(height: 44).padding(6).background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                                HStack(spacing: 8) {
+                                    chip("LAST PAGE", on: !signEveryPage) { signEveryPage = false }
+                                    chip("EVERY PAGE", on: signEveryPage) { signEveryPage = true }
+                                }
+                                Text("Placed bottom-right. It is a picture of your signature, not a certified digital signature.").font(.system(size: 10)).foregroundStyle(Theme.muted)
+                            }
+                        }
+                        section("PASSWORD (OPTIONAL)") {
+                            SecureField("Leave empty for no password", text: $password)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .font(.system(size: 15)).padding(.horizontal, 14).frame(height: 44)
+                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.08)))
+                                .foregroundStyle(.white)
+                            if !password.isEmpty { Text("Anyone opening the PDF must type this. It can't be recovered if you forget it.").font(.system(size: 10)).foregroundStyle(Theme.muted) }
+                        }
                         section("TITLE ON FIRST PAGE (OPTIONAL)") {
                             TextField("e.g. Spring Menu", text: $title)
                                 .font(.system(size: 15)).padding(.horizontal, 14).frame(height: 44)
@@ -2649,9 +2931,9 @@ private struct PDFExportView: View {
                 }
                 Button {
                     haptic(.medium); building = true
-                    let snapshot = images, pp = perPage, pm = pageMode, hq = highQuality, t = title, land = landscape
+                    let snapshot = images, look = style, secret = password, ocr = searchable, sig = signature, every = signEveryPage, pp = perPage, pm = pageMode, hq = highQuality, t = title, land = landscape
                     DispatchQueue.global(qos: .userInitiated).async {
-                        let url = PDFBuilder.build(images: snapshot, perPage: pp, pageMode: pm, highQuality: hq, title: t, landscape: land)
+                        let url = PDFBuilder.build(images: snapshot.map { PDFBuilder.styled($0, look) }, perPage: pp, pageMode: pm, highQuality: hq, title: t, landscape: land, password: secret, searchable: ocr, signature: sig, signEveryPage: every)
                         DispatchQueue.main.async { building = false; if let url { shareURL = url; showShare = true } }
                     }
                 } label: {
@@ -2667,8 +2949,10 @@ private struct PDFExportView: View {
         }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showPicker) { PhotoPicker { images += $0 } }
+        .fullScreenCover(isPresented: $showScanner) { DocumentScanner { images += $0 }.ignoresSafeArea() }
+        .sheet(isPresented: $showSignPad) { SignaturePad { signature = $0 } }
+        .fullScreenCover(isPresented: $showTaker) { PhotoTaker { images.append($0) }.ignoresSafeArea() }
         .sheet(isPresented: $showShare) { if let shareURL { ShareSheet(items: [shareURL]) } }
-        .onAppear { if images.isEmpty && !sessionURLs.isEmpty { images = sessionURLs.compactMap { downsampleImage($0, maxPixel: 2400) } } }
     }
 }
 
